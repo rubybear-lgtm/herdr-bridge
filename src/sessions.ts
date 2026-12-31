@@ -35,6 +35,7 @@ export interface Session {
   idempotencyKey?: string;
   createdAt: string;
   updatedAt: string;
+  expiresAt?: string;
 }
 
 export interface StartSessionInput {
@@ -46,6 +47,7 @@ export interface StartSessionInput {
   idempotencyKey?: string;
   wait?: boolean;
   timeoutMs?: number;
+  ttlMs?: number;
   agentArgs?: string[];
   focus?: boolean;
 }
@@ -240,10 +242,34 @@ function parseWorkspaceCreate(result: unknown): { workspaceId: string; paneId: s
   return out;
 }
 
+/** Claude trust preflight: warn (never block) when the folder is untrusted. */
+function claudeTrustWarnings(cwd: string): string[] {
+  try {
+    const configPath =
+      process.env.HERDR_BRIDGE_CLAUDE_CONFIG || path.join(os.homedir(), '.claude.json');
+    const parsed: unknown = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const projects = asRecord(parsed)?.projects;
+    const project = asRecord(projects)?.[cwd];
+    if (project?.hasTrustDialogAccepted !== true) return ['claude_folder_not_trusted'];
+  } catch {
+    // Any read/parse failure means no warning.
+  }
+  return [];
+}
+
+export interface StartSessionResult {
+  session: Session;
+  created: boolean;
+  promptResult?: unknown;
+  blocked?: boolean;
+  error?: { code: string; message: string };
+  warnings?: string[];
+}
+
 export async function startSession(
   store: SessionStore,
   input: StartSessionInput,
-): Promise<{ session: Session; created: boolean; promptResult?: unknown }> {
+): Promise<StartSessionResult> {
   const kindDef = KINDS[input.kind];
   if (!kindDef) {
     throw new HttpError(
@@ -251,6 +277,9 @@ export async function startSession(
       'validation_error',
       `unknown kind ${JSON.stringify(input.kind)}; expected one of ${Object.keys(KINDS).join(', ')}`,
     );
+  }
+  if (input.ttlMs !== undefined && (!Number.isFinite(input.ttlMs) || input.ttlMs <= 0)) {
+    throw new HttpError(400, 'validation_error', 'ttlMs must be a finite number > 0');
   }
   const cwd = validateCwd(input.cwd);
   const mode: Mode = input.mode === 'poteto' ? 'poteto' : 'plain';
@@ -288,6 +317,9 @@ export async function startSession(
     ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
     createdAt: now,
     updatedAt: now,
+    ...(input.ttlMs !== undefined
+      ? { expiresAt: new Date(Date.now() + input.ttlMs).toISOString() }
+      : {}),
   };
   // Persist after workspace create so a crash later still leaves a record.
   store.add(session);
@@ -308,7 +340,21 @@ export async function startSession(
     String(startTimeoutMs),
   ];
   if (input.agentArgs && input.agentArgs.length) startArgs.push('--', ...input.agentArgs);
-  await runHerdr(startArgs, startTimeoutMs + 10000);
+  const warnings = input.kind === 'claude' ? claudeTrustWarnings(cwd) : [];
+  try {
+    await runHerdr(startArgs, startTimeoutMs + 10000);
+  } catch (err) {
+    if (err instanceof HerdrError && err.code === 'agent_not_ready') {
+      return {
+        session,
+        created: true,
+        blocked: true,
+        error: { code: err.code, message: err.message },
+        ...(warnings.length ? { warnings } : {}),
+      };
+    }
+    throw err;
+  }
   store.touch(session);
   if (input.focus) await focusSession(session).catch(() => {});
 
@@ -321,7 +367,29 @@ export async function startSession(
       timeoutMs: input.timeoutMs,
     });
   }
-  return { session, created: true, promptResult };
+  return { session, created: true, promptResult, ...(warnings.length ? { warnings } : {}) };
+}
+
+/** Remove expired sessions; a failed close still drops the record. */
+export async function reapExpiredSessions(
+  store: SessionStore,
+  now: Date = new Date(),
+): Promise<{ reaped: string[]; failed: string[] }> {
+  const reaped: string[] = [];
+  const failed: string[] = [];
+  for (const session of [...store.sessions]) {
+    if (!session.expiresAt) continue;
+    const expires = Date.parse(session.expiresAt);
+    if (!Number.isFinite(expires) || expires > now.getTime()) continue;
+    try {
+      await closeSession(store, session);
+      reaped.push(session.id);
+    } catch {
+      store.remove(session.id);
+      failed.push(session.id);
+    }
+  }
+  return { reaped, failed };
 }
 
 export interface PromptInput {

@@ -54,6 +54,7 @@ export const TOOLS = [
         idempotencyKey: str,
         wait: bool,
         timeoutMs: num,
+        ttlMs: num,
         focus: bool,
         agentArgs: { type: 'array', items: str },
       },
@@ -113,8 +114,18 @@ async function callTool(store: SessionStore, name: string, args: Record<string, 
     case 'herdr_list_kinds':
       return kindsList();
     case 'herdr_start_session': {
-      const { session, created, promptResult } = await startSession(store, args as unknown as StartSessionInput);
-      return { ...session, created, ...(promptResult !== undefined ? { prompt: promptResult } : {}) };
+      const { session, created, promptResult, blocked, error, warnings } = await startSession(
+        store,
+        args as unknown as StartSessionInput,
+      );
+      return {
+        ...session,
+        created,
+        ...(blocked ? { blocked } : {}),
+        ...(error ? { error } : {}),
+        ...(warnings && warnings.length ? { warnings } : {}),
+        ...(promptResult !== undefined ? { prompt: promptResult } : {}),
+      };
     }
     case 'herdr_list_sessions': {
       const sessions = [];

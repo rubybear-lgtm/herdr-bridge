@@ -3,7 +3,8 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, existsSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, existsSync, statSync, writeFileSync, utimesSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import * as net from 'node:net';
@@ -18,6 +19,9 @@ let base;
 let tmp;
 let logFile;
 let stateFile;
+let tokensFile;
+let auditLogFile;
+let claudeConfigFile;
 const TOKEN = 'test-token';
 
 async function freePort() {
@@ -49,6 +53,24 @@ before(async () => {
   tmp = mkdtempSync(path.join(tmpdir(), 'herdr-bridge-test-'));
   logFile = path.join(tmp, 'fake-herdr.log');
   stateFile = path.join(tmp, 'sessions.json');
+  tokensFile = path.join(tmp, 'tokens.json');
+  auditLogFile = path.join(tmp, 'audit.log');
+  claudeConfigFile = path.join(tmp, 'claude.json');
+  writeFileSync(
+    tokensFile,
+    JSON.stringify({
+      version: 1,
+      tokens: [
+        {
+          id: 'grok-client-1',
+          label: 'grok',
+          hash: createHash('sha256').update('client-token').digest('hex'),
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    }),
+  );
+  writeFileSync(claudeConfigFile, JSON.stringify({ projects: {} }));
   const port = await freePort();
   base = `http://127.0.0.1:${port}`;
   server = spawn(process.execPath, [serverTs], {
@@ -60,6 +82,10 @@ before(async () => {
       HERDR_BRIDGE_PORT: String(port),
       HERDR_BRIDGE_STATE_FILE: stateFile,
       HERDR_BRIDGE_ROOTS: tmp,
+      HERDR_BRIDGE_TOKENS_FILE: tokensFile,
+      HERDR_BRIDGE_AUDIT_LOG: auditLogFile,
+      HERDR_BRIDGE_CLAUDE_CONFIG: claudeConfigFile,
+      HERDR_BRIDGE_REAP_INTERVAL_MS: '200',
       FAKE_HERDR_LOG: logFile,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -280,5 +306,127 @@ test('no env token: server generates local token file (0600), fail-closed until 
     assert.equal(ok.status, 200, 'request with file token succeeds');
   } finally {
     child.kill('SIGTERM');
+  }
+});
+
+test('blocked start returns 202 with session and does not prompt', async () => {
+  const res = await fetch(`${base}/v1/sessions`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({
+      kind: 'omp',
+      cwd: tmp,
+      label: 'blocked-start-x',
+      task: 'this task must not be prompted',
+    }),
+  });
+  assert.equal(res.status, 202);
+  const body = await res.json();
+  assert.equal(body.blocked, true);
+  assert.ok(body.id, 'session id present on blocked start');
+  assert.equal(body.error.code, 'agent_not_ready');
+  const prompts = fakeLog().filter(
+    (a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === 'blocked-start-x',
+  );
+  assert.equal(prompts.length, 0, 'blocked start must not prompt');
+  const del = await fetch(`${base}/v1/sessions/${body.id}`, { method: 'DELETE', headers: auth });
+  assert.equal(del.status, 204);
+});
+
+test('ttlMs sets expiresAt and the reaper removes the session', async () => {
+  const bad = await fetch(`${base}/v1/sessions`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ kind: 'omp', cwd: tmp, label: 'ttl-bad', ttlMs: -5 }),
+  });
+  assert.equal(bad.status, 400, 'invalid ttlMs rejected');
+
+  const res = await fetch(`${base}/v1/sessions`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ kind: 'omp', cwd: tmp, label: 'ttl-check', ttlMs: 600 }),
+  });
+  assert.equal(res.status, 201);
+  const session = await res.json();
+  assert.ok(session.expiresAt, 'expiresAt set from ttlMs');
+
+  const deadline = Date.now() + 6000;
+  let gone = false;
+  while (Date.now() < deadline) {
+    const list = await fetch(`${base}/v1/sessions`, { headers: auth });
+    const body = await list.json();
+    if (!body.sessions.some((s) => s.id === session.id)) {
+      gone = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  assert.ok(gone, 'expired session reaped within ~6s');
+});
+
+test('per-client token works and revocation applies via mtime reload', async () => {
+  const clientAuth = { authorization: 'Bearer client-token' };
+  const ok = await fetch(`${base}/v1/kinds`, { headers: clientAuth });
+  assert.equal(ok.status, 200, 'client token accepted');
+
+  await new Promise((r) => setTimeout(r, 100));
+  writeFileSync(tokensFile, JSON.stringify({ version: 1, tokens: [] }));
+  const future = new Date(Date.now() + 5000);
+  utimesSync(tokensFile, future, future);
+
+  const deadline = Date.now() + 5000;
+  let revoked = false;
+  while (Date.now() < deadline) {
+    const res = await fetch(`${base}/v1/kinds`, { headers: clientAuth });
+    if (res.status === 401) {
+      revoked = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  assert.ok(revoked, 'removed client token rejected after reload');
+});
+
+test('audit log records token labels and never token values', async () => {
+  const deadline = Date.now() + 5000;
+  let content = '';
+  while (Date.now() < deadline) {
+    if (existsSync(auditLogFile)) {
+      content = readFileSync(auditLogFile, 'utf8');
+      if (content.includes('"token":"grok"')) break;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  assert.ok(content.includes('"token":"grok"'), 'audit log has grok label line');
+  assert.ok(!content.includes('client-token'), 'audit log must not contain client token');
+  assert.ok(!content.includes('test-token'), 'audit log must not contain env token');
+});
+
+test('claude trust preflight warns for untrusted folder, omp does not', async () => {
+  const claudeRes = await fetch(`${base}/v1/sessions`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ kind: 'claude', cwd: tmp, label: 'trust-check' }),
+  });
+  assert.equal(claudeRes.status, 201);
+  const claudeSession = await claudeRes.json();
+  assert.ok(
+    Array.isArray(claudeSession.warnings) &&
+      claudeSession.warnings.includes('claude_folder_not_trusted'),
+    'claude session carries trust warning',
+  );
+
+  const ompRes = await fetch(`${base}/v1/sessions`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ kind: 'omp', cwd: tmp, label: 'trust-omp' }),
+  });
+  assert.equal(ompRes.status, 201);
+  const ompSession = await ompRes.json();
+  assert.ok(!ompSession.warnings || ompSession.warnings.length === 0, 'omp session has no warnings');
+
+  for (const s of [claudeSession, ompSession]) {
+    const del = await fetch(`${base}/v1/sessions/${s.id}`, { method: 'DELETE', headers: auth });
+    assert.equal(del.status, 204);
   }
 });

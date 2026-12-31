@@ -16,6 +16,7 @@ import {
   liveInfo,
   promptSession,
   readOutput,
+  reapExpiredSessions,
   requireSession,
   sendKeys,
   startSession,
@@ -57,15 +58,151 @@ function loadOrGenerateToken(): string {
   return generated;
 }
 
-function tokenOk(provided: string): boolean {
-  if (!effectiveToken) return allowInsecure;
-  // Hash both sides so timingSafeEqual always sees equal-length buffers.
-  const a = createHash('sha256').update(provided).digest();
-  const b = createHash('sha256').update(effectiveToken).digest();
-  return timingSafeEqual(a, b);
+interface TokenEntry {
+  id: string;
+  label: string;
+  hash: string;
+  createdAt: string;
+  revokedAt?: string;
+  lastUsedAt?: string;
+}
+
+interface TokenStoreFile {
+  version: number;
+  tokens: TokenEntry[];
+}
+
+interface AuditCtx {
+  token: string;
+  method: string;
+  pathname: string;
+  sessionId?: string;
+  errorCode?: string;
+}
+
+type AuditRes = http.ServerResponse & { auditCtx?: AuditCtx };
+
+function tokensFilePath(): string {
+  return (
+    process.env.HERDR_BRIDGE_TOKENS_FILE || path.join(path.dirname(stateFilePath()), 'tokens.json')
+  );
+}
+
+function auditLogPath(): string {
+  return (
+    process.env.HERDR_BRIDGE_AUDIT_LOG || path.join(path.dirname(stateFilePath()), 'audit.log')
+  );
+}
+
+function loadTokenStore(): TokenStoreFile {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(tokensFilePath(), 'utf8'));
+    if (parsed && typeof parsed === 'object' && Array.isArray((parsed as TokenStoreFile).tokens)) {
+      return parsed as TokenStoreFile;
+    }
+  } catch {}
+  return { version: 1, tokens: [] };
+}
+
+function saveTokenStore(data: TokenStoreFile): void {
+  const file = tokensFilePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {}
+}
+
+// Cache keyed by mtime so token revocation via the local CLI applies
+// without a server restart.
+let tokenStoreCache: { mtimeMs: number; store: TokenStoreFile } | null = null;
+
+function loadTokenStoreCached(): TokenStoreFile {
+  let mtimeMs = 0;
+  try {
+    mtimeMs = fs.statSync(tokensFilePath()).mtimeMs;
+  } catch {}
+  if (tokenStoreCache && tokenStoreCache.mtimeMs === mtimeMs && mtimeMs !== 0) {
+    return tokenStoreCache.store;
+  }
+  const storeData = loadTokenStore();
+  tokenStoreCache = { mtimeMs, store: storeData };
+  return storeData;
+}
+
+function seedLocalToken(token: string): void {
+  try {
+    const data = loadTokenStore();
+    if (data.tokens.length === 0) {
+      data.tokens.push({
+        id: randomBytes(16).toString('hex'),
+        label: 'local',
+        hash: createHash('sha256').update(token).digest('hex'),
+        createdAt: new Date().toISOString(),
+      });
+      saveTokenStore(data);
+      tokenStoreCache = null;
+    }
+  } catch {}
+}
+
+function hashEqual(provided: string, expectedHashHex: string): boolean {
+  try {
+    const a = createHash('sha256').update(provided).digest();
+    const b = Buffer.from(expectedHashHex, 'hex');
+    return b.length === a.length && timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function resolveTokenLabel(provided: string): string | null {
+  if (envToken && provided) {
+    const a = createHash('sha256').update(provided).digest();
+    const b = createHash('sha256').update(envToken).digest();
+    if (timingSafeEqual(a, b)) return 'env';
+  }
+  if (provided) {
+    const data = loadTokenStoreCached();
+    for (const entry of data.tokens) {
+      if (entry.revokedAt) continue;
+      if (hashEqual(provided, entry.hash)) {
+        entry.lastUsedAt = new Date().toISOString();
+        return entry.label;
+      }
+    }
+    if (effectiveToken && !envToken) {
+      const a = createHash('sha256').update(provided).digest();
+      const b = createHash('sha256').update(effectiveToken).digest();
+      if (timingSafeEqual(a, b)) return 'local';
+    }
+  }
+  if (!effectiveToken && allowInsecure) return 'none';
+  return null;
+}
+
+function writeAudit(entry: Record<string, unknown>): void {
+  try {
+    const file = auditLogPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(file, JSON.stringify(entry) + '\n', { mode: 0o600 });
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {}
+  } catch {}
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  const auditRes = res as AuditRes;
+  const ctx = auditRes.auditCtx;
+  if (ctx && body && typeof body === 'object' && 'error' in body) {
+    const err: unknown = body.error;
+    if (err && typeof err === 'object' && 'code' in err && typeof err.code === 'string') {
+      ctx.errorCode = err.code;
+    }
+  }
   const payload = JSON.stringify(body);
   res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) });
   res.end(payload);
@@ -113,10 +250,29 @@ function clampLines(value: string | null): number {
 }
 
 const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || '/', 'http://127.0.0.1');
+  const pathname = url.pathname;
+  const method = req.method || 'GET';
+  const preSegments = pathname.split('/').filter(Boolean);
+  const auditCtx: AuditCtx = {
+    token: pathname === '/healthz' ? 'none' : 'unauthenticated',
+    method,
+    pathname,
+    ...(preSegments[0] === 'v1' && preSegments[1] === 'sessions' && preSegments[2]
+      ? { sessionId: decodeURIComponent(preSegments[2]) }
+      : {}),
+  };
+  const auditRes = res as AuditRes;
+  auditRes.auditCtx = auditCtx;
+  res.on('finish', () => {
+    writeAudit({
+      ts: new Date().toISOString(),
+      ...auditCtx,
+      status: res.statusCode,
+      ...(auditCtx.errorCode ? { errorCode: auditCtx.errorCode } : {}),
+    });
+  });
   try {
-    const url = new URL(req.url || '/', 'http://127.0.0.1');
-    const pathname = url.pathname;
-    const method = req.method || 'GET';
 
     if (method === 'GET' && pathname === '/healthz') {
       let herdr = false;
@@ -132,10 +288,12 @@ const server = http.createServer(async (req, res) => {
 
     const auth = req.headers.authorization || '';
     const provided = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '';
-    if (!tokenOk(provided)) {
+    const tokenLabel = resolveTokenLabel(provided);
+    if (!tokenLabel) {
       sendJson(res, 401, { error: { code: 'unauthorized', message: 'missing or invalid bearer token' } });
       return;
     }
+    auditCtx.token = tokenLabel;
 
     if (pathname === '/mcp') {
       if (method === 'GET') {
@@ -184,12 +342,21 @@ const server = http.createServer(async (req, res) => {
     if (segments[1] === 'sessions') {
       if (method === 'POST' && segments.length === 2) {
         const body = await readJsonBody(req);
-        const { session, created, promptResult } = await startSession(
-          store,
-          body as unknown as StartSessionInput,
-        );
+        const result = await startSession(store, body as unknown as StartSessionInput);
+        const { session, created, promptResult, blocked, error, warnings } = result;
+        if (blocked) {
+          sendJson(res, 202, {
+            ...session,
+            created: true,
+            blocked: true,
+            error,
+            ...(warnings && warnings.length ? { warnings } : {}),
+          });
+          return;
+        }
         sendJson(res, created ? 201 : 200, {
           ...session,
+          ...(warnings && warnings.length ? { warnings } : {}),
           ...(promptResult !== undefined ? { prompt: promptResult } : {}),
         });
         return;
@@ -279,6 +446,7 @@ async function readBodyRaw(req: http.IncomingMessage): Promise<string> {
 function main(): void {
   if (!envToken && !allowInsecure) {
     effectiveToken = loadOrGenerateToken();
+    seedLocalToken(effectiveToken);
     if (process.env.HERDR_BRIDGE_SHOW_TOKEN_PATH !== '0') {
       console.error(`herdr-bridge: token file: ${tokenFilePath()}`);
     }
@@ -286,6 +454,34 @@ function main(): void {
     console.error(
       'herdr-bridge: WARNING HERDR_BRIDGE_ALLOW_INSECURE_LOOPBACK=1 disables auth (loopback test mode only)',
     );
+  }
+  const reapRaw = process.env.HERDR_BRIDGE_REAP_INTERVAL_MS;
+  const reapMs = reapRaw === undefined ? 60000 : Number(reapRaw);
+  if (Number.isFinite(reapMs) && reapMs > 0) {
+    const timer = setInterval(async () => {
+      try {
+        const { reaped, failed } = await reapExpiredSessions(store);
+        for (const sessionId of reaped) {
+          writeAudit({
+            ts: new Date().toISOString(),
+            token: 'system',
+            action: 'reap',
+            sessionId,
+            result: 'closed',
+          });
+        }
+        for (const sessionId of failed) {
+          writeAudit({
+            ts: new Date().toISOString(),
+            token: 'system',
+            action: 'reap',
+            sessionId,
+            result: 'close_failed_removed',
+          });
+        }
+      } catch {}
+    }, reapMs);
+    timer.unref();
   }
   const port = Number.parseInt(process.env.HERDR_BRIDGE_PORT || '7717', 10);
   // Hard-coded loopback bind. Never 0.0.0.0; no env override widens this.

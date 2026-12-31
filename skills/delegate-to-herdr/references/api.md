@@ -12,7 +12,7 @@ Every endpoint except `GET /healthz` requires
 | GET | `/healthz` | — (no auth) | `{ok, herdr}` |
 | GET | `/v1/status` | — | `{server, status, version}` (raw herdr text) |
 | GET | `/v1/kinds` | — | `{kinds: [{kind, herdrKind, label}]}` |
-| POST | `/v1/sessions` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, agentArgs?, focus?}` | session (201; 200 on idempotent replay), plus `prompt` when a task was sent. `focus: true` brings the workspace front in attached classic herdr TUI clients |
+| POST | `/v1/sessions` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, ttlMs?, agentArgs?, focus?}` | session (201; 200 on idempotent replay), plus `prompt` when a task was sent. `focus: true` brings the workspace front in attached classic herdr TUI clients. `ttlMs` (finite, > 0) sets `expiresAt`; expired sessions are reaped. When the agent start is blocked (`agent_not_ready`), returns 202 with the session, `created: true`, `blocked: true`, and `error`, and sends no prompt. Claude creates for untrusted folders add `warnings: ["claude_folder_not_trusted"]` |
 | GET | `/v1/sessions` | — | `{sessions: [...]}` with best-effort `liveState` |
 | GET | `/v1/sessions/:id` | — | session + `live` agent info |
 | POST | `/v1/sessions/:id/prompt` | `{text, mode?, wait?, timeoutMs?}` | `{result}` |
@@ -37,7 +37,7 @@ Stateless JSON-RPC 2.0. Methods: `initialize`, `ping`, `tools/list`,
 | --- | --- |
 | `herdr_status` | — |
 | `herdr_list_kinds` | — |
-| `herdr_start_session` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, agentArgs?, focus?}` |
+| `herdr_start_session` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, ttlMs?, agentArgs?, focus?}` (result includes `blocked`/`error` on a blocked start, and `warnings` when non-empty) |
 | `herdr_list_sessions` | — |
 | `herdr_get_session` | `{id}` |
 | `herdr_prompt` | `{id, text, mode?, wait?, timeoutMs?}` |

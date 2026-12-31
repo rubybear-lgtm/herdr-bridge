@@ -8,7 +8,7 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "start": "node src/server.ts",
-    "test": "node --test tests/integration.test.mjs",
-    "smoke": "node --check bin/herdr-bridge-mcp && node -e \"import('./src/server.ts').then(() => console.log('smoke ok'))\""
+    "test": "node --test tests/integration.test.mjs tests/tokens-cli.test.mjs",
+    "smoke": "node --check bin/herdr-bridge-mcp && node --check scripts/tokens.mjs && node -e \"import('./src/server.ts').then(() => console.log('smoke ok'))\""
   }
 }

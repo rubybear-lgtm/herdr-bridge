@@ -33,6 +33,8 @@ node src/server.ts     # listens on 127.0.0.1:7717
 
 Auth is local and fail-closed. On first start the server generates a bearer token at `~/.local/state/herdr-bridge/token` (mode 0600, directory 0700; override with `HERDR_BRIDGE_TOKEN_FILE`) and reuses it on later boots. It prints only the token file path to stderr, never the token value. You can instead set `HERDR_BRIDGE_TOKEN` explicitly. Local clients need no configuration: the stdio shim reads that same token file. Remote clients get the token when the owner copies it into their MCP client env once, out of band.
 
+For remote clients, issue a per-client token locally instead of sharing the local token: `node scripts/tokens.mjs add <label>` prints the token once and stores only its sha256 hash. `node scripts/tokens.mjs list` and `revoke <idOrLabel>` manage them. Revocation applies without a restart (the server reloads `tokens.json` when its mtime changes). There is no HTTP API for token management, so a stolen token cannot mint new ones.
+
 Publish to your tailnet (never the public internet):
 
 ```bash
@@ -74,7 +76,7 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 | GET | `/healthz` | `{ok, herdr}` probe, no auth |
 | GET | `/v1/status` | herdr status/version text |
 | GET | `/v1/kinds` | agent kinds registry (`claude`, `omp`) |
-| POST | `/v1/sessions` | create workspace + agent, optional task prompt; 201, or 200 on idempotent replay |
+| POST | `/v1/sessions` | create workspace + agent, optional task prompt; 201, 200 on idempotent replay, or 202 when the agent start is blocked (`blocked: true`, session record included) |
 | GET | `/v1/sessions` | tracked sessions with best-effort live state |
 | GET | `/v1/sessions/:id` | one session + live agent info |
 | POST | `/v1/sessions/:id/prompt` | prompt the agent (`mode: "poteto"` pins poteto-mode) |
@@ -92,7 +94,7 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 | --- | --- |
 | `herdr_status` | herdr reachability + raw status text |
 | `herdr_list_kinds` | kinds registry |
-| `herdr_start_session` | create workspace + agent, optional task (`mode: "poteto"`, `idempotencyKey`, `wait`, `focus`) |
+| `herdr_start_session` | create workspace + agent, optional task (`mode: "poteto"`, `idempotencyKey`, `wait`, `focus`, `ttlMs`) |
 | `herdr_list_sessions` | tracked sessions + live state |
 | `herdr_get_session` | one session + live info |
 | `herdr_prompt` | send a prompt |
@@ -109,7 +111,10 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 - The bearer token is still required over Tailscale Serve. Every route except `/healthz` requires `Authorization: Bearer <token>`, compared in constant time. Serve authenticates devices to your tailnet; the token authenticates API callers. Both layers apply.
 - Authentication is handled locally and is fail-closed. If `HERDR_BRIDGE_TOKEN` is unset, the server loads or generates a local token file (path: `HERDR_BRIDGE_TOKEN_FILE`, else `<stateDir>/token` where stateDir defaults to `~/.local/state/herdr-bridge`). The token is 32 random bytes hex, the file is mode 0600 (directory 0700), it is gitignored, and it is reused across restarts. At boot the server prints only the token file path to stderr, never the token value. `HERDR_BRIDGE_ALLOW_INSECURE_LOOPBACK=1` disables auth for local tests only; never use it with `tailscale serve` running.
 - How a remote client gets the token: the owner reads the token file on this machine once and copies it into the remote MCP client's env (`HERDR_BRIDGE_TOKEN`) out of band. No token is ever committed to this repo or shipped in `plugin.json` / `mcp.json` / `.mcp.json`.
-- Rotate the token by deleting the token file and restarting the server. It generates a fresh one; then update your clients.
+- Per-client tokens: issue them on this machine with `node scripts/tokens.mjs add <label>` (the token prints once; only its sha256 hash is stored in `tokens.json`, mode 0600, directory 0700, at `HERDR_BRIDGE_TOKENS_FILE` or `<stateDir>/tokens.json`). The legacy token file value is seeded into the store as label `local` when the store is empty; `HERDR_BRIDGE_TOKEN`, when set, is accepted as label `env` and is never stored. `node scripts/tokens.mjs revoke <idOrLabel>` revokes a client immediately, with no restart. Token management is local-only CLI work; there is no token-management HTTP API.
+- Audit log: every request appends one JSON line to `audit.log` (`HERDR_BRIDGE_AUDIT_LOG` or `<stateDir>/audit.log`, mode 0600) with the timestamp, token label, method, pathname, session id when present, status, and error code when present. Reaper events are logged under token label `system`. Token values, request bodies, and prompt text are never logged.
+- JWT was considered and rejected. The issuer and verifier would be the same local server, so signatures add no trust boundary. Revocation would still need a local store, making per-client opaque tokens simpler. Static MCP clients hold a fixed bearer token and cannot refresh short-lived JWTs.
+- Rotate a per-client token by revoking it (`node scripts/tokens.mjs revoke <idOrLabel>`) and issuing a replacement with `add`. Rotate the local shim token by deleting the token file and restarting the server; it generates a fresh one, then update your clients.
 - Anyone holding the token can drive herdr on this machine, so treat it like a password.
 - `cwd` on create must be absolute, exist, and sit under `HERDR_BRIDGE_ROOTS` (colon-separated, default `~/Documents/dev`).
 
@@ -124,9 +129,10 @@ Remote agents pay per token. A local Claude Code / OMP session on this machine r
 - Sessions persist in a single JSON file (`HERDR_BRIDGE_STATE_FILE`, default `~/.local/state/herdr-bridge/sessions.json`), written atomically. Fine for one operator; not a fleet store.
 - Live agent state is best-effort per request (`unknown` when herdr does not answer).
 - Focus targets the classic herdr server (`~/.config/herdr/herdr.sock`). It brings the workspace front for TUI clients attached to that server (plain `herdr`). It does not create terminals in the separate `herdr-core` app (`hc` terminals, `/run/user/1000/herdr-core/default.sock`).
-- First Claude Code session in a folder stops at Claude's "Trust this folder?" dialog. Herdr reports it as `blocked` and `agent start` returns `agent_not_ready`. Trust the folder once (locally in a terminal, or via `herdr_send_keys` after reading the pane), then prompt the session. Never answer a blocked approval UI blind: read `herdr_read_output` first.
+- First Claude Code session in a folder stops at Claude's "Trust this folder?" dialog. Herdr reports it as `blocked` and `agent start` returns `agent_not_ready`. The bridge returns HTTP 202 with the session record and `blocked: true` instead of failing the create; trust the folder once (locally in a terminal, or via `herdr_send_keys` after reading the pane), then prompt the session. Never answer a blocked approval UI blind: read `herdr_read_output` first. For `kind: "claude"`, creates also carry a `claude_folder_not_trusted` warning when `~/.claude.json` shows the folder untrusted; the warning never blocks the start.
+- Sessions can carry a TTL: pass `ttlMs` on create and the record gains `expiresAt`. A background reaper (`HERDR_BRIDGE_REAP_INTERVAL_MS`, default 60000; 0 or invalid disables it) closes expired sessions and drops their records even when the close fails. Idempotent replays do not extend `expiresAt`.
 - TypeScript runs via Node type stripping: keep syntax erasable (no enums, namespaces, or parameter properties).
 
 ## Configuration
 
-See `.env.example`. `HERDR_BRIDGE_PORT` (7717), `HERDR_BRIDGE_ROOTS`, `HERDR_BRIDGE_STATE_FILE`, and `HERDR_BIN` are optional. For a supervised install, copy `deploy/herdr-bridge.service.example` to `~/.config/systemd/user/` and fill in the token.
+See `.env.example`. `HERDR_BRIDGE_PORT` (7717), `HERDR_BRIDGE_ROOTS`, `HERDR_BRIDGE_STATE_FILE`, and `HERDR_BIN` are optional. Token and audit paths default under the state directory: `HERDR_BRIDGE_TOKENS_FILE`, `HERDR_BRIDGE_AUDIT_LOG`, `HERDR_BRIDGE_REAP_INTERVAL_MS` (60000), and `HERDR_BRIDGE_CLAUDE_CONFIG` (`~/.claude.json`) override them. For a supervised install, copy `deploy/herdr-bridge.service.example` to `~/.config/systemd/user/` and fill in the token.

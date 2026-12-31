@@ -44,6 +44,9 @@ if (cmd === '--version') {
 } else if (cmd === 'workspace' && sub === 'close') {
   out({ result: { ok: true, closed: argv[2] } });
 } else if (cmd === 'agent' && sub === 'start') {
+  if (String(argv[2] ?? '').includes('blocked-start')) {
+    fail('agent_not_ready', 'agent blocked during startup');
+  }
   const t = Number(argValue('--timeout') ?? 0);
   if (t > 300000) fail('invalid_agent_timeout', 'agent start timeout max is 300000ms');
   out({ result: { agent: argv[2], kind: argValue('--kind'), state: 'running' } });

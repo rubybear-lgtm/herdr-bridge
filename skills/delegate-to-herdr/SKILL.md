@@ -45,12 +45,15 @@ agent's own context unless you pass that context in the task text.
 
 - Never prompt an agent that `herdr_wait`/output shows as blocked or waiting
   on a human question. Read the output, answer the question, then prompt.
-- A start that returns `agent_not_ready` means the agent is blocked during
-  startup (for Claude: the folder-trust dialog, or a first-run renderer
-  prompt). Read the output first. Dismiss a startup prompt with
+- A blocked start returns HTTP 202 (REST) with the session record,
+  `blocked: true`, and an `agent_not_ready` error (MCP: same fields on the
+  tool result). It means the agent is blocked during startup (for Claude:
+  the folder-trust dialog, or a first-run renderer prompt), and no task
+  prompt was sent. Read the output first. Dismiss a startup prompt with
   `herdr_send_keys` only after reading what it asks, or have the owner
   trust the folder once. The session record persists, so prompt or close
-  it after resolving the prompt.
+  it after resolving the prompt. A `claude_folder_not_trusted` warning on
+  a Claude create also means the folder-trust dialog is likely waiting.
 - Verify the session `id` before prompting or closing. Only close sessions
   this bridge created (tracked records); the bridge refuses unknown ids.
 - Keep tasks self-contained: cwd, goal, constraints, and how to verify.
@@ -67,5 +70,10 @@ agent's own context unless you pass that context in the task text.
   unset. Local stdio clients read that file automatically. A remote client
   owner copies the token into their MCP client env once, out of band. The
   shipped `mcp.json` leaves it blank on purpose; never commit a real token.
+  Per-client tokens are issued locally by the owner with
+  `scripts/tokens.mjs add <label>` (hashed at rest, revoked with
+  `scripts/tokens.mjs revoke <idOrLabel>`); there is no token-management
+  HTTP API. The bridge writes a JSONL audit log (`audit.log`, token
+  labels only, never token values or prompt text).
 
 Full endpoint and tool reference: [references/api.md](references/api.md).
