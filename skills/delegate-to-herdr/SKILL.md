@@ -96,5 +96,9 @@ agent's own context unless you pass that context in the task text.
   `scripts/tokens.mjs revoke <idOrLabel>`); there is no token-management
   HTTP API. The bridge writes a JSONL audit log (`audit.log`, token
   labels only, never token values or prompt text).
+- A secretless connector mode also exists: when the owner enables
+  `HERDR_BRIDGE_TRUST_TAILSCALE_USER` with their Tailscale login, a client
+  reaching the bridge through Tailscale Serve needs no bearer token. It is
+  owner-enabled, off by default, and audited as `tailscale:<login>`.
 
 Full endpoint and tool reference: [references/api.md](references/api.md).

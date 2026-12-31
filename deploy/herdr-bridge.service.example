@@ -13,6 +13,7 @@ Environment=HERDR_BRIDGE_TOKEN=
 Environment=HERDR_BRIDGE_PORT=7717
 Environment=HERDR_BRIDGE_ROOTS=/home/ruby/Documents/dev
 Environment=HERDR_BRIDGE_STATE_FILE=
+Environment=HERDR_BRIDGE_TRUST_TAILSCALE_USER=
 Environment=HERDR_BRIDGE_REAP_INTERVAL_MS=10000
 ExecStart=/usr/local/bin/node src/server.ts
 Restart=on-failure

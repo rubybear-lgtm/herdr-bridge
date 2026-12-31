@@ -121,6 +121,7 @@ before(async () => {
       HERDR_BRIDGE_REAP_INTERVAL_MS: '200',
       HERDR_BRIDGE_OMP_BIN: fakeOmp,
       HERDR_BRIDGE_MODEL_ALIASES_FILE: aliasesFile,
+      HERDR_BRIDGE_TRUST_TAILSCALE_USER: '',
       FAKE_HERDR_LOG: logFile,
       FAKE_OMP_LOG: ompLogFile,
       FAKE_READ_MARKER: 'DONE_MARKER_7',
@@ -148,6 +149,15 @@ test('healthz needs no auth and reports fake herdr', async () => {
 test('unauthenticated requests get 401', async () => {
   const res = await fetch(`${base}/v1/kinds`);
   assert.equal(res.status, 401);
+  const body = await res.json();
+  assert.equal(body.error.code, 'unauthorized');
+});
+
+test('tailscale login header alone is rejected when trust is off (main server)', async () => {
+  const res = await fetch(`${base}/v1/kinds`, {
+    headers: { 'Tailscale-User-Login': 'rubybear-lgtm@github' },
+  });
+  assert.equal(res.status, 401, 'identity header must not authenticate while trust is off');
   const body = await res.json();
   assert.equal(body.error.code, 'unauthorized');
 });
@@ -341,6 +351,86 @@ test('no env token: server generates local token file (0600), fail-closed until 
 
     const ok = await fetch(`${base2}/v1/kinds`, { headers: { authorization: `Bearer ${fileToken}` } });
     assert.equal(ok.status, 200, 'request with file token succeeds');
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+test('tailscale identity trust: allowlist login passes, others fail, bearer wins', async () => {
+  const port = await freePort();
+  const audit2Log = path.join(tmp, 'audit2.log');
+  const env = { ...process.env };
+  delete env.HERDR_BRIDGE_ALLOW_INSECURE_LOOPBACK;
+  const child = spawn(process.execPath, [serverTs], {
+    cwd: root,
+    env: {
+      ...env,
+      HERDR_BIN: fakeHerdr,
+      FAKE_HERDR_LOG: logFile,
+      HERDR_BRIDGE_TOKEN: TOKEN,
+      HERDR_BRIDGE_TRUST_TAILSCALE_USER: 'rubybear-lgtm@github, other@example.com',
+      HERDR_BRIDGE_PORT: String(port),
+      HERDR_BRIDGE_STATE_FILE: path.join(tmp, 'tailscale-test', 'sessions.json'),
+      HERDR_BRIDGE_TOKENS_FILE: path.join(tmp, 'tailscale-test', 'tokens.json'),
+      HERDR_BRIDGE_AUDIT_LOG: audit2Log,
+      HERDR_BRIDGE_ROOTS: tmp,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const base2 = `http://127.0.0.1:${port}`;
+  try {
+    const deadline = Date.now() + 10000;
+    let healthy = false;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`${base2}/healthz`);
+        if (res.ok) { healthy = true; break; }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(healthy, 'tailscale-trust server becomes healthy');
+
+    const allowed = await fetch(`${base2}/v1/kinds`, {
+      headers: { 'Tailscale-User-Login': 'rubybear-lgtm@github' },
+    });
+    assert.equal(allowed.status, 200, 'allowlisted tailscale login without bearer succeeds');
+
+    const denied = await fetch(`${base2}/v1/kinds`, {
+      headers: { 'Tailscale-User-Login': 'mallory@evil.example' },
+    });
+    assert.equal(denied.status, 401, 'non-allowlisted tailscale login is rejected');
+
+    const bearerWins = await fetch(`${base2}/v1/kinds`, {
+      headers: {
+        authorization: `Bearer ${TOKEN}`,
+        'Tailscale-User-Login': 'mallory@evil.example',
+      },
+    });
+    assert.equal(bearerWins.status, 200, 'valid bearer wins over a non-allowlisted login header');
+
+    const bearerOnly = await fetch(`${base2}/v1/kinds`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(bearerOnly.status, 200, 'bearer-only request still succeeds (regression)');
+
+    const auditDeadline = Date.now() + 5000;
+    let content = '';
+    while (Date.now() < auditDeadline) {
+      if (existsSync(audit2Log)) {
+        content = readFileSync(audit2Log, 'utf8');
+        if (content.includes('"token":"tailscale:rubybear-lgtm@github"')) break;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.ok(
+      content.includes('"token":"tailscale:rubybear-lgtm@github"'),
+      'audit log records the tailscale identity label',
+    );
+    assert.ok(
+      !content.includes('tailscale:mallory@evil.example'),
+      'bearer-authenticated request keeps its bearer label, not the login header',
+    );
+    assert.ok(!content.includes(TOKEN), 'audit log must not contain token values');
   } finally {
     child.kill('SIGTERM');
   }

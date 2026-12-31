@@ -59,6 +59,39 @@ that support custom headers must supply this one themselves. If the bot
 client supports OAuth-style or env-var expansion in its local config, use
 that. Never paste the token into chat, prompts, or committed files.
 
+## Secretless connector path (owner-enabled)
+
+For clients that cannot hold a bearer token, such as the Grok UI connector,
+the owner can enable Tailscale identity trust on the bridge machine:
+
+```text
+HERDR_BRIDGE_TRUST_TAILSCALE_USER=rubybear-lgtm@github
+```
+
+Replace the login with the owner's own Tailscale user login. The server
+reads this allowlist at boot, so enabling or changing it needs a bridge
+restart. With it set, a request that arrives through Tailscale Serve needs
+no `Authorization` header when the Serve-injected `Tailscale-User-Login`
+matches an entry. A client-forged login header sent through Serve is
+overwritten with the real login, so the header cannot be spoofed on that
+path. Every identity-trusted call is audited with the label
+`tailscale:<login>`. Leaving the variable empty keeps this path off, and
+the bearer path below is unaffected either way.
+
+The Grok UI then adds a secretless streamable HTTP connector pointing at:
+
+```text
+https://studio.tailfc5c87.ts.net:8445/mcp
+```
+
+No Authorization header and no token go into the connector. Limits of this
+path: the connector works on user-started turns only, and MCP UI cards may
+vary by client. Standard bearer clients keep working with their own labels
+(a valid bearer always wins over the identity header). The main vault path
+is unchanged: the `grok-bot` per-client token, its file location, and its
+revocation flow above still apply to clients that use them. Never publish
+this endpoint through Funnel; Funnel injects no identity headers.
+
 ## First manual test
 
 Give the bot a task like this in chat:

@@ -1,6 +1,7 @@
 // herdr-bridge entrypoint: loopback HTTP REST (/v1/*) + MCP (/mcp).
 // Bind 127.0.0.1 only. Tailscale Serve publishes it to the tailnet; the
-// bearer token is the only application-level auth.
+// bearer token is the application-level auth, with an opt-in exception
+// for Serve-injected Tailscale identity (HERDR_BRIDGE_TRUST_TAILSCALE_USER).
 import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -29,6 +30,14 @@ import { handleMcpMessage } from './mcp.ts';
 
 const envToken = process.env.HERDR_BRIDGE_TOKEN || '';
 const allowInsecure = process.env.HERDR_BRIDGE_ALLOW_INSECURE_LOOPBACK === '1';
+// Opt-in Tailscale identity trust, off by default (empty allowlist).
+// Comma-separated Tailscale user logins, matched case-insensitively.
+const trustedTailscaleUsers = new Set(
+  (process.env.HERDR_BRIDGE_TRUST_TAILSCALE_USER || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean),
+);
 let effectiveToken = envToken;
 const store = new SessionStore(stateFilePath());
 
@@ -289,7 +298,17 @@ const server = http.createServer(async (req, res) => {
 
     const auth = req.headers.authorization || '';
     const provided = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : '';
-    const tokenLabel = resolveTokenLabel(provided);
+    // Bearer resolution runs first (existing labels win, and the
+    // insecure-loopback 'none' bypass inside it keeps its precedence).
+    // Tailscale identity is consulted only after bearer fails.
+    let tokenLabel = resolveTokenLabel(provided);
+    if (!tokenLabel && trustedTailscaleUsers.size > 0) {
+      const rawLogin = req.headers['tailscale-user-login'];
+      const login = (Array.isArray(rawLogin) ? rawLogin[0] : rawLogin)?.trim() ?? '';
+      if (login && trustedTailscaleUsers.has(login.toLowerCase())) {
+        tokenLabel = `tailscale:${login}`;
+      }
+    }
     if (!tokenLabel) {
       sendJson(res, 401, { error: { code: 'unauthorized', message: 'missing or invalid bearer token' } });
       return;
