@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "herdr-bridge",
+  "version": "0.1.0",
+  "description": "Delegate coding tasks to a local herdr-managed Claude Code / OMP session over HTTP + MCP, so remote agents spend local subscription usage instead of their own.",
+  "author": { "name": "ruby" },
+  "license": "MIT",
+  "keywords": ["herdr", "mcp", "claude-code", "omp", "delegate"],
+  "extensions": {
+    "dev.herdr.bridge": {
+      "omp": {
+        "note": "Loads the stdio MCP shim from mcp.json; start sessions with the herdr_start_session tool."
+      }
+    }
+  }
+}

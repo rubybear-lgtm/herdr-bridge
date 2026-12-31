@@ -1,0 +1,57 @@
+#!/usr/bin/env node
+// Stdio MCP shim: newline-delimited JSON-RPC on stdin/stdout, forwarded one
+// message at a time to the bridge's Streamable HTTP MCP endpoint. No tool
+// definitions live here; the bridge owns them.
+import { createInterface } from 'node:readline';
+import { readFileSync } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+const base = (process.env.HERDR_BRIDGE_URL || 'http://127.0.0.1:7717').replace(/\/+$/, '');
+
+// Token resolution (local clients need zero config): env first, then the
+// server's auto-generated local token file, else no Authorization header.
+function resolveToken() {
+  if (process.env.HERDR_BRIDGE_TOKEN) return process.env.HERDR_BRIDGE_TOKEN;
+  const file =
+    process.env.HERDR_BRIDGE_TOKEN_FILE ||
+    path.join(os.homedir(), '.local', 'state', 'herdr-bridge', 'token');
+  try {
+    return readFileSync(file, 'utf8').trim() || '';
+  } catch {
+    return '';
+  }
+}
+const token = resolveToken();
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let chain = Promise.resolve();
+
+async function forward(line) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    process.stderr.write(`herdr-bridge-mcp: dropping non-JSON line\n`);
+    return;
+  }
+  const headers = { 'content-type': 'application/json' };
+  if (token) headers.authorization = `Bearer ${token}`;
+  try {
+    const res = await fetch(`${base}/mcp`, { method: 'POST', headers, body: JSON.stringify(parsed) });
+    if (res.status === 202) return;
+    const text = await res.text();
+    if (text.trim()) process.stdout.write(text.trim() + '\n');
+  } catch (err) {
+    const msg = { jsonrpc: '2.0', id: parsed?.id ?? null, error: { code: -32603, message: String(err?.message || err) } };
+    process.stdout.write(JSON.stringify(msg) + '\n');
+  }
+}
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  chain = chain.then(() => forward(line));
+});
+rl.on('close', async () => {
+  await chain;
+});

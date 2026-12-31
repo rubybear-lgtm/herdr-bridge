@@ -1,0 +1,62 @@
+---
+name: delegate-to-herdr
+description: Delegate a coding task to a local Claude Code or OMP session via the herdr-bridge MCP tools, so the work runs on this machine's subscription instead of burning the calling agent's usage. Use when a task is substantial coding work (edits, debugging, tests, refactors) that a local agent session can carry, and the bridge tools (herdr_start_session et al.) are available.
+---
+
+# Delegate to Herdr
+
+herdr-bridge runs coding-agent sessions (Claude Code, OMP) on the machine
+that hosts Herdr, driven through MCP tools or the REST API on loopback,
+published to the tailnet with Tailscale Serve. Delegating moves the token
+spend to that machine's Claude/OMP subscription.
+
+## When to delegate
+
+- The task is real coding work: change code, run tests, debug a failure.
+- The calling agent would otherwise burn its own usage on long tool loops.
+- The repo lives on the bridge machine (cwd is under its allowed roots).
+
+Do not delegate one-shot questions, chat, or anything needing the calling
+agent's own context unless you pass that context in the task text.
+
+## Workflow
+
+1. Pick a kind: `claude` or `omp` (`herdr_list_kinds` shows what exists).
+2. Start a session with `herdr_start_session`:
+   - `kind`, `cwd` (absolute, under the bridge roots), `task` (self-contained;
+     the local agent does not see your conversation).
+   - `mode: "poteto"` pins poteto-mode in the session. Prefer it.
+   - `idempotencyKey`: set one per task so a retry never creates a second
+     workspace for the same job.
+   - `wait: true` + `timeoutMs` if you want the first prompt to complete
+     before returning; otherwise poll.
+3. Poll progress with `herdr_wait` (until idle/blocked states) and
+   `herdr_read_output` to read what the local agent produced.
+4. Send follow-ups with `herdr_prompt`; use `herdr_send_keys` only for raw
+   keys (Escape, Enter, Ctrl-C).
+5. Verify the result yourself (diff, tests) before trusting it.
+6. Close with `herdr_close_session` when done. Always close; workspaces
+   left running hold panes and confuse later sessions.
+
+## Safety
+
+- Never prompt an agent that `herdr_wait`/output shows as blocked or waiting
+  on a human question. Read the output, answer the question, then prompt.
+- Verify the session `id` before prompting or closing. Only close sessions
+  this bridge created (tracked records); the bridge refuses unknown ids.
+- Keep tasks self-contained: cwd, goal, constraints, and how to verify.
+- Secrets never go in task text. The bridge token lives in client config
+  (`HERDR_BRIDGE_TOKEN`), never in prompts or plugin files.
+
+## Configuration
+
+- `HERDR_BRIDGE_URL`: bridge base URL. Local: `http://127.0.0.1:7717`.
+  Remote (tailnet): `https://<host>.tailnet.ts.net:8445`.
+- `HERDR_BRIDGE_TOKEN`: bearer token for every call except `/healthz`.
+  The server generates one locally on first start (token file, mode 0600,
+  under `~/.local/state/herdr-bridge/token` by default) when the env var is
+  unset. Local stdio clients read that file automatically. A remote client
+  owner copies the token into their MCP client env once, out of band. The
+  shipped `mcp.json` leaves it blank on purpose; never commit a real token.
+
+Full endpoint and tool reference: [references/api.md](references/api.md).

@@ -1,0 +1,14 @@
+{
+  "name": "herdr-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Loopback HTTP + MCP bridge to the local Herdr CLI. Remote agents delegate coding sessions to this machine.",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "node --test tests/integration.test.mjs",
+    "smoke": "node --check bin/herdr-bridge-mcp && node -e \"import('./src/server.ts').then(() => console.log('smoke ok'))\""
+  }
+}

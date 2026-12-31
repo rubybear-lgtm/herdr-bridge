@@ -1,0 +1,21 @@
+# Example systemd user unit. Copy to ~/.config/systemd/user/herdr-bridge.service,
+# fill in the token, then: systemctl --user daemon-reload && systemctl --user enable --now herdr-bridge
+[Unit]
+Description=herdr-bridge (loopback HTTP + MCP bridge to Herdr)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ruby/Documents/dev/herdr-bridge
+Environment=PATH=/home/ruby/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HERDR_BRIDGE_TOKEN=
+Environment=HERDR_BRIDGE_PORT=7717
+Environment=HERDR_BRIDGE_ROOTS=/home/ruby/Documents/dev
+Environment=HERDR_BRIDGE_STATE_FILE=
+ExecStart=/usr/local/bin/node src/server.ts
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

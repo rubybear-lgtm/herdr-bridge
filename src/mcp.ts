@@ -1,0 +1,221 @@
+// Stateless MCP Streamable HTTP: hand-rolled JSON-RPC 2.0 over POST /mcp.
+// Tools delegate to the same domain workflow as the REST API; no logic is
+// duplicated here.
+import {
+  HttpError,
+  KINDS,
+  SessionStore,
+  closeSession,
+  herdrStatus,
+  liveInfo,
+  promptSession,
+  readOutput,
+  requireSession,
+  sendKeys,
+  startSession,
+  waitSession,
+} from './sessions.ts';
+import type { StartSessionInput } from './sessions.ts';
+
+export const SERVER_INFO = { name: 'herdr-bridge', version: '0.1.0' };
+export const PROTOCOL_VERSION = '2025-03-26';
+
+const str = { type: 'string' };
+const num = { type: 'number' };
+const bool = { type: 'boolean' };
+
+function schema(properties: Record<string, unknown>, required: string[]): unknown {
+  return { type: 'object', properties, required, additionalProperties: false };
+}
+
+export const TOOLS = [
+  {
+    name: 'herdr_status',
+    description: 'Check that the herdr CLI/server is reachable and report its status text.',
+    inputSchema: schema({}, []),
+  },
+  {
+    name: 'herdr_list_kinds',
+    description: 'List agent kinds this bridge can start (claude, omp).',
+    inputSchema: schema({}, []),
+  },
+  {
+    name: 'herdr_start_session',
+    description:
+      'Start a coding-agent session in a herdr workspace. mode "poteto" pins poteto-mode via prompt preamble. idempotencyKey makes retries safe.',
+    inputSchema: schema(
+      {
+        kind: str,
+        cwd: str,
+        task: str,
+        label: str,
+        mode: { type: 'string', enum: ['poteto', 'plain'] },
+        idempotencyKey: str,
+        wait: bool,
+        timeoutMs: num,
+        agentArgs: { type: 'array', items: str },
+      },
+      ['kind', 'cwd'],
+    ),
+  },
+  {
+    name: 'herdr_list_sessions',
+    description: 'List sessions this bridge created, with best-effort live state.',
+    inputSchema: schema({}, []),
+  },
+  {
+    name: 'herdr_get_session',
+    description: 'Get one session by id, with best-effort live agent info.',
+    inputSchema: schema({ id: str }, ['id']),
+  },
+  {
+    name: 'herdr_prompt',
+    description: 'Send a prompt to a session agent. Refuses implicitly via herdr error when the agent is blocked.',
+    inputSchema: schema({ id: str, text: str, mode: { type: 'string', enum: ['poteto', 'plain'] }, wait: bool, timeoutMs: num }, ['id', 'text']),
+  },
+  {
+    name: 'herdr_read_output',
+    description: 'Read recent terminal output for a session.',
+    inputSchema: schema({ id: str, lines: num }, ['id']),
+  },
+  {
+    name: 'herdr_wait',
+    description: 'Wait until the session agent reaches a state (default: idle-ish herdr wait semantics).',
+    inputSchema: schema({ id: str, timeoutMs: num, states: { type: 'array', items: str } }, ['id']),
+  },
+  {
+    name: 'herdr_send_keys',
+    description: 'Send raw keys (e.g. Escape, Enter) to a session agent.',
+    inputSchema: schema({ id: str, keys: { type: 'array', items: str } }, ['id', 'keys']),
+  },
+  {
+    name: 'herdr_close_session',
+    description: 'Close the herdr workspace for a session this bridge created and drop its record.',
+    inputSchema: schema({ id: str }, ['id']),
+  },
+];
+
+function kindsList(): unknown {
+  return { kinds: Object.values(KINDS).map((k) => ({ kind: k.kind, herdrKind: k.herdrKind, label: k.label })) };
+}
+
+async function callTool(store: SessionStore, name: string, args: Record<string, unknown>): Promise<unknown> {
+  switch (name) {
+    case 'herdr_status':
+      return herdrStatus();
+    case 'herdr_list_kinds':
+      return kindsList();
+    case 'herdr_start_session': {
+      const { session, created, promptResult } = await startSession(store, args as unknown as StartSessionInput);
+      return { ...session, created, ...(promptResult !== undefined ? { prompt: promptResult } : {}) };
+    }
+    case 'herdr_list_sessions': {
+      const sessions = [];
+      for (const s of store.sessions) sessions.push({ ...s, liveState: (await liveInfo(s)).state });
+      return { sessions };
+    }
+    case 'herdr_get_session': {
+      const session = requireSession(store, String(args.id ?? ''));
+      return { ...session, live: await liveInfo(session) };
+    }
+    case 'herdr_prompt': {
+      const session = requireSession(store, String(args.id ?? ''));
+      const result = await promptSession(store, session, {
+        text: String(args.text ?? ''),
+        mode: typeof args.mode === 'string' ? args.mode : undefined,
+        wait: args.wait === true,
+        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+      });
+      return { result };
+    }
+    case 'herdr_read_output': {
+      const session = requireSession(store, String(args.id ?? ''));
+      const lines = typeof args.lines === 'number' ? args.lines : 120;
+      return { text: await readOutput(session, lines) };
+    }
+    case 'herdr_wait': {
+      const session = requireSession(store, String(args.id ?? ''));
+      const result = await waitSession(session, {
+        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+        states: Array.isArray(args.states) ? (args.states as string[]) : undefined,
+      });
+      return { result };
+    }
+    case 'herdr_send_keys': {
+      const session = requireSession(store, String(args.id ?? ''));
+      const result = await sendKeys(session, args.keys as string[]);
+      return { result };
+    }
+    case 'herdr_close_session': {
+      const session = requireSession(store, String(args.id ?? ''));
+      await closeSession(store, session);
+      return { closed: true, id: session.id };
+    }
+    default:
+      throw new HttpError(400, 'unknown_tool', `unknown tool: ${name}`);
+  }
+}
+
+function errorInfo(err: unknown): { code: string; message: string } {
+  if (err instanceof HttpError) return { code: err.code, message: err.message };
+  if (err && typeof err === 'object' && 'code' in err) {
+    const e = err as { code?: unknown; message?: unknown };
+    return { code: String(e.code ?? 'error'), message: String(e.message ?? err) };
+  }
+  return { code: 'error', message: String(err) };
+}
+
+/** Returns a JSON-RPC response object, or null for notifications (HTTP 202). */
+export async function handleMcpMessage(store: SessionStore, msg: unknown): Promise<unknown> {
+  if (!msg || typeof msg !== 'object') {
+    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } };
+  }
+  const { id, method, params } = msg as { id?: unknown; method?: unknown; params?: Record<string, unknown> };
+  if (typeof method !== 'string' || method.startsWith('notifications/')) return null;
+  const rpcId = id ?? null;
+  try {
+    switch (method) {
+      case 'initialize':
+        return {
+          jsonrpc: '2.0',
+          id: rpcId,
+          result: {
+            protocolVersion: PROTOCOL_VERSION,
+            capabilities: { tools: {} },
+            serverInfo: SERVER_INFO,
+          },
+        };
+      case 'ping':
+        return { jsonrpc: '2.0', id: rpcId, result: {} };
+      case 'tools/list':
+        return { jsonrpc: '2.0', id: rpcId, result: { tools: TOOLS } };
+      case 'tools/call': {
+        const name = String(params?.name ?? '');
+        const args = (params?.arguments ?? {}) as Record<string, unknown>;
+        try {
+          const result = await callTool(store, name, args);
+          return {
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { content: [{ type: 'text', text: JSON.stringify(result) }] },
+          };
+        } catch (err) {
+          const { code, message } = errorInfo(err);
+          return {
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify({ error: { code, message } }) }],
+              isError: true,
+            },
+          };
+        }
+      }
+      default:
+        return { jsonrpc: '2.0', id: rpcId, error: { code: -32601, message: `method not found: ${method}` } };
+    }
+  } catch (err) {
+    const { message } = errorInfo(err);
+    return { jsonrpc: '2.0', id: rpcId, error: { code: -32603, message } };
+  }
+}

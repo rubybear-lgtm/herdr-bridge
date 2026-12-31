@@ -1,0 +1,129 @@
+# herdr-bridge
+
+Delegate coding work to a local Claude Code / OMP session instead of burning a remote agent's usage.
+
+herdr-bridge exposes the local [Herdr](https://herdr.dev) CLI as an authenticated HTTP REST API and an MCP Streamable HTTP endpoint, bound to loopback and published tailnet-only with Tailscale Serve. A remote agent (Grok Bot, Claude Code on another machine, OMP) starts a session on this box, prompts it, waits, reads output, and closes it. The token spend lands on this machine's Claude/OMP subscription sessions, not the caller's.
+
+## Architecture
+
+```
+remote agent (client MCP config)
+  |  HTTPS :8445 (tailnet only, bearer token)
+  v
+Tailscale Serve --https=8445--> http://127.0.0.1:7717
+                                  |
+                            herdr-bridge (node src/server.ts)
+                            REST /v1/*  +  MCP POST /mcp
+                                  |  execFile (no shell)
+                                  v
+                            herdr CLI --> herdr server --> panes
+                                  |                     (claude / omp agents)
+                            sessions.json (atomic writes, idempotent create)
+```
+
+Local clients can skip the network entirely: the `bin/herdr-bridge-mcp` stdio shim forwards newline JSON-RPC to the same `/mcp` endpoint. The plugin ships both entries (see `mcp.json`).
+
+## Quickstart
+
+Requirements: Node >= 22, `herdr` on PATH, TypeScript-free (Node type stripping runs `src/server.ts` directly). Zero npm dependencies.
+
+```bash
+node src/server.ts     # listens on 127.0.0.1:7717
+```
+
+Auth is local and fail-closed. On first start the server generates a bearer token at `~/.local/state/herdr-bridge/token` (mode 0600, directory 0700; override with `HERDR_BRIDGE_TOKEN_FILE`) and reuses it on later boots. It prints only the token file path to stderr, never the token value. You can instead set `HERDR_BRIDGE_TOKEN` explicitly. Local clients need no configuration: the stdio shim reads that same token file. Remote clients get the token when the owner copies it into their MCP client env once, out of band.
+
+Publish to your tailnet (never the public internet):
+
+```bash
+./scripts/tailscale-serve.sh
+```
+
+That runs `tailscale serve --bg --https=8445 http://127.0.0.1:7717`. Reach the bridge at `https://<this-machine>.<tailnet>.ts.net:8445`.
+
+Point an MCP client at it. For a local stdio client, use the shipped `mcp.json` `herdr-bridge` entry and set `HERDR_BRIDGE_TOKEN` in your own copy of the config. For a remote client, use the `herdr-bridge-remote` streamable-http entry, edit the host to your machine, and add the bearer token in your client's own header config. No token is ever committed to this repo.
+
+Tests (fake herdr, no network, no real herdr server):
+
+```bash
+npm test
+```
+
+## Install as a plugin
+
+This repo root is an Agent Plugins 1.0.0 plugin (`plugin.json`, `mcp.json`), and also a Claude Code plugin (`.claude-plugin/plugin.json`, `.mcp.json`, `marketplace.json`).
+
+Claude Code:
+
+```bash
+claude plugin validate .
+claude plugin marketplace add /home/ruby/Documents/dev/herdr-bridge
+claude plugin install herdr-bridge@herdr-bridge
+```
+
+OMP: load the plugin from this directory with your usual OMP plugin mechanism. The Agent Plugins `extensions` block in `plugin.json` carries a minimal OMP note; the stdio shim in `mcp.json` is the portable entry.
+
+The bundled skill `skills/delegate-to-herdr/SKILL.md` teaches an agent when to delegate, how to run the workflow, and the safety rules. Its `references/api.md` is the full endpoint and tool reference.
+
+## REST API
+
+Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /healthz`. Errors are `{error: {code, message}}`.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/healthz` | `{ok, herdr}` probe, no auth |
+| GET | `/v1/status` | herdr status/version text |
+| GET | `/v1/kinds` | agent kinds registry (`claude`, `omp`) |
+| POST | `/v1/sessions` | create workspace + agent, optional task prompt; 201, or 200 on idempotent replay |
+| GET | `/v1/sessions` | tracked sessions with best-effort live state |
+| GET | `/v1/sessions/:id` | one session + live agent info |
+| POST | `/v1/sessions/:id/prompt` | prompt the agent (`mode: "poteto"` pins poteto-mode) |
+| GET | `/v1/sessions/:id/output?lines=N` | recent terminal output as `{text}` |
+| POST | `/v1/sessions/:id/wait` | wait for agent states |
+| POST | `/v1/sessions/:id/keys` | send raw keys |
+| DELETE | `/v1/sessions/:id` | close the herdr workspace, drop the record (204) |
+
+## MCP tools
+
+`POST /mcp` is stateless JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`; notifications get 202; GET is 405).
+
+| Tool | Purpose |
+| --- | --- |
+| `herdr_status` | herdr reachability + raw status text |
+| `herdr_list_kinds` | kinds registry |
+| `herdr_start_session` | create workspace + agent, optional task (`mode: "poteto"`, `idempotencyKey`, `wait`) |
+| `herdr_list_sessions` | tracked sessions + live state |
+| `herdr_get_session` | one session + live info |
+| `herdr_prompt` | send a prompt |
+| `herdr_read_output` | read recent output |
+| `herdr_wait` | wait for states |
+| `herdr_send_keys` | send raw keys |
+| `herdr_close_session` | close workspace, drop record |
+
+## Security model
+
+- The server listens on loopback only (`127.0.0.1`, hard-coded; no env var widens the bind, and it never binds `0.0.0.0`). It is never an open server exposed to the internet.
+- The only network exposure is `tailscale serve`, which publishes the loopback port to your tailnet only: reachable by authenticated tailnet members, NOT Funnel and NOT the public internet. Never run `tailscale funnel` for this service.
+- The bearer token is still required over Tailscale Serve. Every route except `/healthz` requires `Authorization: Bearer <token>`, compared in constant time. Serve authenticates devices to your tailnet; the token authenticates API callers. Both layers apply.
+- Authentication is handled locally and is fail-closed. If `HERDR_BRIDGE_TOKEN` is unset, the server loads or generates a local token file (path: `HERDR_BRIDGE_TOKEN_FILE`, else `<stateDir>/token` where stateDir defaults to `~/.local/state/herdr-bridge`). The token is 32 random bytes hex, the file is mode 0600 (directory 0700), it is gitignored, and it is reused across restarts. At boot the server prints only the token file path to stderr, never the token value. `HERDR_BRIDGE_ALLOW_INSECURE_LOOPBACK=1` disables auth for local tests only; never use it with `tailscale serve` running.
+- How a remote client gets the token: the owner reads the token file on this machine once and copies it into the remote MCP client's env (`HERDR_BRIDGE_TOKEN`) out of band. No token is ever committed to this repo or shipped in `plugin.json` / `mcp.json` / `.mcp.json`.
+- Rotate the token by deleting the token file and restarting the server. It generates a fresh one; then update your clients.
+- Anyone holding the token can drive herdr on this machine, so treat it like a password.
+- `cwd` on create must be absolute, exist, and sit under `HERDR_BRIDGE_ROOTS` (colon-separated, default `~/Documents/dev`).
+
+## Why delegate
+
+Remote agents pay per token. A local Claude Code / OMP session on this machine runs under its subscription. Routing long coding loops (edit, test, debug) to a local session keeps the remote agent for orchestration and judgment, and moves the bulk token spend home.
+
+## Limits
+
+- One machine, one herdr server. The bridge only ever talks to the local `herdr` binary (`HERDR_BIN` overrides the path).
+- Requires `herdr` installed and, for real work, its server (the bridge spawns it detached if `workspace list` reports it down, then polls).
+- Sessions persist in a single JSON file (`HERDR_BRIDGE_STATE_FILE`, default `~/.local/state/herdr-bridge/sessions.json`), written atomically. Fine for one operator; not a fleet store.
+- Live agent state is best-effort per request (`unknown` when herdr does not answer).
+- First Claude Code session in a folder stops at Claude's "Trust this folder?" dialog. Herdr reports it as `blocked` and `agent start` returns `agent_not_ready`. Trust the folder once (locally in a terminal, or via `herdr_send_keys` after reading the pane), then prompt the session. Never answer a blocked approval UI blind: read `herdr_read_output` first.
+- TypeScript runs via Node type stripping: keep syntax erasable (no enums, namespaces, or parameter properties).
+
+## Configuration
+
+See `.env.example`. `HERDR_BRIDGE_PORT` (7717), `HERDR_BRIDGE_ROOTS`, `HERDR_BRIDGE_STATE_FILE`, and `HERDR_BIN` are optional. For a supervised install, copy `deploy/herdr-bridge.service.example` to `~/.config/systemd/user/` and fill in the token.

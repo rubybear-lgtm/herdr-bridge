@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "herdr-bridge": {
+      "type": "stdio",
+      "command": "./bin/herdr-bridge-mcp",
+      "env": {
+        "HERDR_BRIDGE_URL": "http://127.0.0.1:7717",
+        "HERDR_BRIDGE_TOKEN": ""
+      }
+    },
+    "herdr-bridge-remote": {
+      "type": "streamable-http",
+      "url": "https://studio.tailfc5c87.ts.net:8445/mcp"
+    }
+  }
+}

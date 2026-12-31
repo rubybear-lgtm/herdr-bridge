@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "herdr-bridge": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/herdr-bridge-mcp"],
+      "env": {
+        "HERDR_BRIDGE_URL": "http://127.0.0.1:7717"
+      }
+    }
+  }
+}

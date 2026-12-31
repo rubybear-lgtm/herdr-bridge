@@ -1,0 +1,10 @@
+{
+  "name": "herdr-bridge",
+  "plugins": [
+    {
+      "name": "herdr-bridge",
+      "source": "./",
+      "description": "Delegate coding tasks to local herdr Claude Code / OMP sessions over HTTP + MCP."
+    }
+  ]
+}
