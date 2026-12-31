@@ -42,6 +42,9 @@ function logArgvList() {
 function logHasPrompt(name) {
   return logArgvList().some((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === name);
 }
+function promptCountFor(name) {
+  return logArgvList().filter((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === name).length;
+}
 /** Prior `agent read` lines for this name. This invocation's own line was
  * already appended above, so subtract it. */
 function priorReadCount(name) {
@@ -71,6 +74,31 @@ if (cmd === '--version') {
   out({ result: { ok: true, focused: argv[2] } });
 } else if (cmd === 'workspace' && sub === 'close') {
   out({ result: { ok: true, closed: argv[2] } });
+} else if (cmd === 'worktree' && sub === 'create') {
+  const label = argValue('--label') ?? '';
+  const safeLabel = label.replace(/[^a-zA-Z0-9_-]+/g, '-') || randomUUID().slice(0, 8);
+  const id = `ws-wt-${safeLabel}`;
+  const wtPath = argValue('--path') ?? '';
+  out({
+    result: {
+      workspace: {
+        workspace_id: id,
+        worktree: {
+          checkout_path: wtPath,
+          is_linked_worktree: true,
+          repo_root: argValue('--cwd') ?? '',
+        },
+      },
+      tab: { tab_id: `tab-${id}` },
+      root_pane: { pane_id: `pane-${id}`, cwd: wtPath },
+    },
+  });
+} else if (cmd === 'worktree' && sub === 'remove') {
+  const id = argValue('--workspace') ?? argv[2] ?? '';
+  if (String(id).includes('wt-dirty') || process.env.FAKE_WT_DIRTY === '1') {
+    fail('dirty_worktree_requires_force', 'worktree is dirty; pass --force to remove it');
+  }
+  out({ result: { type: 'worktree_removed', workspace_id: id } });
 } else if (cmd === 'agent' && sub === 'start') {
   if (String(argv[2] ?? '').includes('blocked-start')) {
     fail('agent_not_ready', 'agent blocked during startup');
@@ -84,13 +112,26 @@ if (cmd === '--version') {
   }
   out({ result: { ok: true, agent: argv[2] } });
 } else if (cmd === 'agent' && sub === 'read') {
-  let text = `fake output for ${argv[2]}\n`;
-  const marker = process.env.FAKE_READ_MARKER;
-  if (marker && logHasPrompt(argv[2])) text += `${marker}\n`;
-  // Unstable panes never repeat verbatim: every read carries a fresh tick.
-  if (String(argv[2] ?? '').includes('unstable-')) text += ` tick${priorReadCount(argv[2])}`;
-  // Echo panes are stable but always show the omp working indicator.
-  if (String(argv[2] ?? '').includes('echo-')) text += '\n  Working…\n';
+  const priorPrompts = promptCountFor(argv[2]);
+  let text;
+  if (String(argv[2] ?? '').includes('redraw-')) {
+    // Redraw pane: not append-only. Prompt lines insert in the middle,
+    // the head line drops, and the repeated STATUS tail stays at the end.
+    text =
+      priorPrompts === 0
+        ? `fake output for ${argv[2]}\nSTATUS LINE\n`
+        : Array.from({ length: priorPrompts }, (_, i) => `prompt-line-${i + 1}\n`).join('') +
+          'STATUS LINE\n';
+  } else {
+    text = `fake output for ${argv[2]}\n`;
+    const marker = process.env.FAKE_READ_MARKER;
+    if (marker && logHasPrompt(argv[2])) text += `${marker}\n`;
+    for (let i = 1; i <= priorPrompts; i++) text += `prompt-line-${i}\n`;
+    // Unstable panes never repeat verbatim: every read carries a fresh tick.
+    if (String(argv[2] ?? '').includes('unstable-')) text += ` tick${priorReadCount(argv[2])}`;
+    // Echo panes are stable but always show the omp working indicator.
+    if (String(argv[2] ?? '').includes('echo-')) text += '\n  Working…\n';
+  }
   out({ result: { text } });
 } else if (cmd === 'agent' && sub === 'get') {
   const state = String(argv[2] ?? '').includes('busy-') ? 'working' : 'idle';

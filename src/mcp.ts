@@ -11,7 +11,7 @@ import {
   listModels,
   liveInfo,
   promptSession,
-  readOutput,
+  readOutputWithCursor,
   requireSession,
   sendKeys,
   startSession,
@@ -62,6 +62,7 @@ export const TOOLS = [
         agentArgs: { type: 'array', items: str },
         model: str,
         intent: { type: 'string', enum: ['fast', 'balanced', 'deep'] },
+        worktree: bool,
       },
       ['kind', 'cwd'],
     ),
@@ -97,8 +98,9 @@ export const TOOLS = [
   },
   {
     name: 'herdr_read_output',
-    description: 'Read recent terminal output for a session.',
-    inputSchema: schema({ id: str, lines: num }, ['id']),
+    description:
+      'Read recent terminal output for a session. Pass a cursor from a previous call to get only new output since then (reset:true means the reply is a full snapshot).',
+    inputSchema: schema({ id: str, lines: num, cursor: str }, ['id']),
     _meta: { ui: { resourceUri: SESSION_URI } },
   },
   {
@@ -177,7 +179,9 @@ async function callTool(store: SessionStore, name: string, args: Record<string, 
     case 'herdr_read_output': {
       const session = requireSession(store, String(args.id ?? ''));
       const lines = typeof args.lines === 'number' ? args.lines : 120;
-      return { id: session.id, text: await readOutput(session, lines) };
+      const cursor = typeof args.cursor === 'string' && args.cursor ? args.cursor : undefined;
+      const out = await readOutputWithCursor(session, lines, cursor);
+      return { id: session.id, text: out.text, cursor: out.cursor, reset: out.reset };
     }
     case 'herdr_wait': {
       const session = requireSession(store, String(args.id ?? ''));
@@ -198,8 +202,15 @@ async function callTool(store: SessionStore, name: string, args: Record<string, 
     }
     case 'herdr_close_session': {
       const session = requireSession(store, String(args.id ?? ''));
-      await closeSession(store, session);
-      return { closed: true, id: session.id };
+      const worktree = session.worktree;
+      const info = await closeSession(store, session);
+      return {
+        closed: true,
+        id: session.id,
+        ...(worktree
+          ? { worktree: { branch: worktree.branch, path: worktree.path, removed: info.worktreeRemoved ?? false } }
+          : {}),
+      };
     }
     default:
       throw new HttpError(400, 'unknown_tool', `unknown tool: ${name}`);

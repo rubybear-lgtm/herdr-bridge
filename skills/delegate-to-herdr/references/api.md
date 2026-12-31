@@ -13,15 +13,15 @@ Every endpoint except `GET /healthz` requires
 | GET | `/v1/status` | — | `{server, status, version}` (raw herdr text) |
 | GET | `/v1/kinds` | — | `{kinds: [{kind, herdrKind, label}]}` |
 | GET | `/v1/models?kind=omp&q=flash` | `kind?` (default `omp`), `q?` substring filter | `{kind, models: [{provider, id, selector, name, contextWindow, maxTokens, thinking, allowed}], excludedByPolicy}`. OMP policy-banned models are excluded and counted in `excludedByPolicy` (within the query-filtered set). Other kinds return `models: []` plus an explanatory `note`. omp query failure is 502 `models_unavailable` |
-| POST | `/v1/sessions` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, waitFor?, timeoutMs?, ttlMs?, agentArgs?, focus?, model?, intent?}` | session (201; 200 on idempotent replay), plus `prompt` when a task was sent. `focus: true` brings the workspace front in attached classic herdr TUI clients. `ttlMs` (finite, > 0) sets `expiresAt`; expired sessions are reaped. When the agent start is blocked (`agent_not_ready`), returns 202 with the session, `created: true`, `blocked: true`, and `error`, and sends no prompt. Claude creates for untrusted folders add `warnings: ["claude_folder_not_trusted"]`. Model selection resolves on the bridge box (see below); start results may carry model `warnings` on every path, including blocked 202s. If the sanitized agent name is already taken (tracked session or live herdr agent), the bridge suffixes it (`-2`, `-3`, ..., truncated to 32 chars) and adds `agent_name_suffixed:<base>-><chosen>` to `warnings` |
+| POST | `/v1/sessions` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, waitFor?, timeoutMs?, ttlMs?, agentArgs?, focus?, model?, intent?, worktree?}` | session (201; 200 on idempotent replay), plus `prompt` when a task was sent. `focus: true` brings the workspace front in attached classic herdr TUI clients. `worktree: true` runs the agent in a linked worktree checkout (see below). At the `HERDR_BRIDGE_MAX_SESSIONS` cap, non-replay creates fail with 429 `max_sessions_reached`. `ttlMs` (finite, > 0) sets `expiresAt`; expired sessions are reaped. When the agent start is blocked (`agent_not_ready`), returns 202 with the session, `created: true`, `blocked: true`, and `error`, and sends no prompt. Claude creates for untrusted folders add `warnings: ["claude_folder_not_trusted"]`. Model selection resolves on the bridge box (see below); start results may carry model `warnings` on every path, including blocked 202s. If the sanitized agent name is already taken (tracked session or live herdr agent), the bridge suffixes it (`-2`, `-3`, ..., truncated to 32 chars) and adds `agent_name_suffixed:<base>-><chosen>` to `warnings` |
 | GET | `/v1/sessions` | — | `{sessions: [...]}` with best-effort `liveState` |
 | GET | `/v1/sessions/:id` | — | session + `live` agent info |
 | POST | `/v1/sessions/:id/prompt` | `{text, mode?, wait?, waitFor?, timeoutMs?, queue?}` | `{result}`. 409 `agent_busy` when the agent's live state is `working`, unless `queue: true`. OMP `waitFor` adds `result.waitFor: {match, matched, timedOut, unstableMatch}`; an omp `agent_prompt_stalled` converts to a 200 `{stalled: true, submitted: true, code, note}` result (see below) |
-| GET | `/v1/sessions/:id/output?lines=120` | — | `{text}` |
+| GET | `/v1/sessions/:id/output?lines=120&cursor=<cursor>` | — | `{text, cursor, reset}`. First, unknown, or other-session cursor: full snapshot with `reset: true` and a fresh cursor. Known cursor: line-diff delta since that cursor last saw (new/changed middle lines; repeated head/tail lines such as status boilerplate excluded), `reset: false`; empty `text` means nothing new. No common lines: full snapshot with `reset: true` under the same cursor, so treat any `reset: true` delta as a full snapshot. Keep `lines` stable across polls of one cursor. |
 | POST | `/v1/sessions/:id/wait` | `{timeoutMs?, states?}` | `{result}` |
 | POST | `/v1/sessions/:id/keys` | `{keys: [string]}` | `{result}` |
 | POST | `/v1/sessions/:id/focus` | — | `{result}` with `focused: true`; brings workspace and agent pane front in classic TUI clients |
-| DELETE | `/v1/sessions/:id` | — | 204, closes the herdr workspace |
+| DELETE | `/v1/sessions/:id` | — | 204, closes the herdr workspace. Worktree sessions remove the checkout when clean (dirty checkouts fall back to workspace close, checkout retained); the branch is never deleted. |
 
 Model params on create: `model` (fuzzy name or `provider/model` pin) wins
 over `intent` (`fast|balanced|deep`). Both resolve on the bridge box through
@@ -48,7 +48,19 @@ check is a snapshot, not a lock, so state can change before herdr accepts
 the prompt and herdr's own `agent_blocked` still applies. Errors are
 `{error: {code, message}}`; herdr errors pass their code through (502, or
 409 for `agent_blocked` / `agent_not_ready` / `agent_busy`); validation
-is 400; unknown routes are 404.
+is 400; unknown routes are 404. Creates at the
+`HERDR_BRIDGE_MAX_SESSIONS` cap fail with 429 `max_sessions_reached`
+(idempotent replays of an existing key still succeed).
+
+Worktree sessions: `worktree: true` on create requires `cwd` inside a git
+repo (400 `worktree_not_git` otherwise). The bridge creates branch
+`herdr/<name>` at `<repoRoot>-herdr-<name>` and the session record gains
+`worktree: {branch, path, repoRoot}` with `cwd` set to the checkout path.
+Closing runs `herdr worktree remove` (clean checkout: checkout deleted,
+branch kept). A dirty checkout fails removal, so the bridge closes the
+workspace only and retains the checkout and branch on disk; MCP close
+results report `worktree.removed: false` in that case. The bridge never
+deletes the branch.
 
 OMP `waitFor` (prompt and create-with-task): herdr has no OMP detection
 manifest (`herdr agent explain` shows `default_known_agent_idle_fallback`),
@@ -103,16 +115,16 @@ and use the text results.
 | --- | --- |
 | `herdr_status` | — |
 | `herdr_list_kinds` | — |
-| `herdr_start_session` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, waitFor?, timeoutMs?, ttlMs?, agentArgs?, focus?, model?, intent?}` (result includes `blocked`/`error` on a blocked start, and `warnings` when non-empty; OMP policy-banned resolved models fail with `model_policy_blocked` before any workspace is created; omp-only `waitFor` applies to the create-time task prompt) |
+| `herdr_start_session` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, waitFor?, timeoutMs?, ttlMs?, agentArgs?, focus?, model?, intent?, worktree?}` (result includes `blocked`/`error` on a blocked start, and `warnings` when non-empty; OMP policy-banned resolved models fail with `model_policy_blocked` before any workspace is created; omp-only `waitFor` applies to the create-time task prompt; `worktree: true` adds `worktree: {branch, path, repoRoot}` to the session record and sets `cwd` to the checkout path, 400 `worktree_not_git` when `cwd` is not in a git repo; at the session cap, 429 `max_sessions_reached`) |
 | `herdr_list_models` | `{kind?, q?}` (omp catalog with policy-banned models excluded and counted in `excludedByPolicy`; other kinds return empty + `note`) |
 | `herdr_list_sessions` | — |
 | `herdr_get_session` | `{id}` |
 | `herdr_prompt` | `{id, text, mode?, wait?, waitFor?, timeoutMs?, queue?}` (`agent_busy` rejection when the agent is working, unless `queue: true`; omp-only `waitFor` result gains `waitFor: {match, matched, timedOut, unstableMatch}`; omp `agent_prompt_stalled` returns `{stalled: true, submitted: true, code, note}`) |
-| `herdr_read_output` | `{id, lines?}` |
+| `herdr_read_output` | `{id, lines?, cursor?}` returns `{id, text, cursor, reset}`; pass a previous `cursor` for an incremental delta (`reset: false`), otherwise a full snapshot (`reset: true`) |
 | `herdr_wait` | `{id, timeoutMs?, states?}` |
 | `herdr_send_keys` | `{id, keys}` |
 | `herdr_focus_session` | `{id}` |
-| `herdr_close_session` | `{id}` |
+| `herdr_close_session` | `{id}` returns `{closed: true, id}`; for worktree sessions it also gains `worktree: {branch, path, removed}` (`removed: false` when a dirty checkout was retained after the workspace-close fallback). The branch is never deleted. |
 
 `tools/call` returns `content: [{type: "text", text: <JSON>}]`, with
 `isError: true` and the error JSON in the text payload on failure.

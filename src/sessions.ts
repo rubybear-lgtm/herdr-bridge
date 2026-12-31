@@ -6,7 +6,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { HerdrError, runBinaryText, runHerdr, runHerdrText, spawnHerdrServer } from './herdr.ts';
 
 export interface KindDef {
@@ -36,6 +36,7 @@ export interface Session {
   createdAt: string;
   updatedAt: string;
   expiresAt?: string;
+  worktree?: { branch: string; path: string; repoRoot: string };
 }
 
 export type Intent = 'fast' | 'balanced' | 'deep';
@@ -55,6 +56,15 @@ export interface StartSessionInput {
   focus?: boolean;
   model?: string;
   intent?: Intent;
+  worktree?: boolean;
+}
+
+/** Session cap from HERDR_BRIDGE_MAX_SESSIONS: an integer > 0, else unbounded. */
+export function maxSessions(): number {
+  const raw = process.env.HERDR_BRIDGE_MAX_SESSIONS;
+  if (raw === undefined) return Infinity;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : Infinity;
 }
 
 export class HttpError extends Error {
@@ -486,7 +496,12 @@ function pick(record: Record<string, unknown> | undefined, keys: string[]): stri
 }
 
 // Envelope casings differ across herdr versions; normalize only at this boundary.
-function parseWorkspaceCreate(result: unknown): { workspaceId: string; paneId: string; tabId?: string } {
+function parseWorkspaceCreate(result: unknown): {
+  workspaceId: string;
+  paneId: string;
+  tabId?: string;
+  worktree?: { checkoutPath?: string; repoRoot?: string };
+} {
   const root = asRecord(result);
   const workspaceId =
     pick(asRecord(root?.workspace), ['workspace_id', 'workspaceId']) ??
@@ -502,11 +517,27 @@ function parseWorkspaceCreate(result: unknown): { workspaceId: string; paneId: s
   if (!workspaceId || !paneId) {
     throw new HerdrError('invalid_response', `cannot parse workspace create result: ${JSON.stringify(result)}`);
   }
-  const out: { workspaceId: string; paneId: string; tabId?: string } = {
+  const out: {
+    workspaceId: string;
+    paneId: string;
+    tabId?: string;
+    worktree?: { checkoutPath?: string; repoRoot?: string };
+  } = {
     workspaceId: String(workspaceId),
     paneId: String(paneId),
   };
   if (tabId) out.tabId = String(tabId);
+  const wt = asRecord(asRecord(root?.workspace)?.worktree);
+  if (wt) {
+    const checkoutPath = pick(wt, ['checkout_path', 'checkoutPath']);
+    const repoRoot = pick(wt, ['repo_root', 'repoRoot']);
+    if (checkoutPath || repoRoot) {
+      out.worktree = {
+        ...(checkoutPath ? { checkoutPath: String(checkoutPath) } : {}),
+        ...(repoRoot ? { repoRoot: String(repoRoot) } : {}),
+      };
+    }
+  }
   return out;
 }
 
@@ -617,6 +648,14 @@ export async function startSession(
     }
   }
 
+  if (store.sessions.length >= maxSessions()) {
+    throw new HttpError(
+      429,
+      'max_sessions_reached',
+      `maximum sessions reached (${maxSessions()}); close a session before starting another`,
+    );
+  }
+
   // Fail fast on the OMP model policy, before any workspace is created.
   // The effective model is checked whatever its source: resolved
   // model/intent or an explicit agentArgs --model must not bypass policy.
@@ -633,22 +672,73 @@ export async function startSession(
   const name = uniqueAgentName(baseName, await takenAgentNames(store));
   const nameWarnings = name !== baseName ? [`agent_name_suffixed:${baseName}->${name}`] : [];
   const label = input.label || name;
-  const created = await runHerdr(
-    ['workspace', 'create', '--cwd', cwd, '--label', label, input.focus ? '--focus' : '--no-focus'],
-    30000,
-  );
-  const { workspaceId, paneId, tabId } = parseWorkspaceCreate(created);
+  let workspaceId: string;
+  let paneId: string;
+  let tabId: string | undefined;
+  let worktreeInfo: Session['worktree'];
+  let sessionCwd = cwd;
+  if (input.worktree) {
+    let repoRoot = '';
+    try {
+      repoRoot = (
+        await runBinaryText('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], 30000)
+      ).trim();
+    } catch {
+      repoRoot = '';
+    }
+    if (!repoRoot) {
+      throw new HttpError(400, 'worktree_not_git', `cwd ${cwd} is not inside a git repository`);
+    }
+    const branch = `herdr/${name}`;
+    const wtPath = `${repoRoot}-herdr-${name}`;
+    const created = await runHerdr(
+      [
+        'worktree',
+        'create',
+        '--cwd',
+        cwd,
+        '--branch',
+        branch,
+        '--path',
+        wtPath,
+        '--label',
+        label,
+        input.focus ? '--focus' : '--no-focus',
+      ],
+      60000,
+    );
+    const parsed = parseWorkspaceCreate(created);
+    workspaceId = parsed.workspaceId;
+    paneId = parsed.paneId;
+    tabId = parsed.tabId;
+    worktreeInfo = {
+      branch,
+      path: parsed.worktree?.checkoutPath ?? wtPath,
+      repoRoot: parsed.worktree?.repoRoot ?? repoRoot,
+    };
+    sessionCwd = worktreeInfo.path;
+  } else {
+    const created = await runHerdr(
+      ['workspace', 'create', '--cwd', cwd, '--label', label, input.focus ? '--focus' : '--no-focus'],
+      30000,
+    );
+    const parsed = parseWorkspaceCreate(created);
+    workspaceId = parsed.workspaceId;
+    paneId = parsed.paneId;
+    tabId = parsed.tabId;
+  }
   const now = new Date().toISOString();
   const session: Session = {
     id: `sess-${randomUUID().slice(0, 8)}`,
     name,
     kind: input.kind,
     mode,
-    cwd,
+    cwd: sessionCwd,
     label,
     workspaceId,
     paneId,
     ...(tabId ? { tabId } : {}),
+    ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
     ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
     createdAt: now,
     updatedAt: now,
@@ -731,6 +821,7 @@ export async function reapExpiredSessions(
       await closeSession(store, session);
       reaped.push(session.id);
     } catch {
+      evictSessionCursors(session.id);
       store.remove(session.id);
       failed.push(session.id);
     }
@@ -885,6 +976,61 @@ export async function readOutput(session: Session, lines: number): Promise<strin
   return extractText(result);
 }
 
+// Incremental output cursors: each cursor id maps to the last full snapshot
+// seen for its session. A known cursor returns only the delta since that
+// snapshot; an unknown or mismatched cursor resets with a full snapshot.
+// Snapshots live in memory only and die with the process or the session.
+const cursorStore = new Map<string, { sessionId: string; text: string }>();
+
+export function evictSessionCursors(sessionId: string): void {
+  for (const [cursor, entry] of cursorStore) {
+    if (entry.sessionId === sessionId) cursorStore.delete(cursor);
+  }
+}
+
+function newCursorId(): string {
+  return `cur_${randomBytes(6).toString('hex')}`;
+}
+
+// Line-based diff, not string append: TUI snapshots are not append-only.
+// New lines insert in the middle while status/border boilerplate repeats
+// at the tail (and old head lines scroll off), so a tail-anchor search can
+// match at the very end and slice the delta to empty. The delta is the
+// new snapshot's middle lines between the longest common line prefix and
+// suffix; repeated head/tail lines are excluded.
+function computeDelta(prev: string, cur: string): { text: string; reset: boolean } {
+  const p = prev.split('\n');
+  const c = cur.split('\n');
+  let pre = 0;
+  while (pre < p.length && pre < c.length && p[pre] === c[pre]) pre++;
+  let suf = 0;
+  const maxSuf = Math.min(p.length - pre, c.length - pre);
+  while (suf < maxSuf && p[p.length - 1 - suf] === c[c.length - 1 - suf]) suf++;
+  const deltaLines = c.slice(pre, c.length - suf);
+  if (pre === 0 && suf === 0 && deltaLines.length === c.length) {
+    return { text: cur, reset: true };
+  }
+  return { text: deltaLines.join('\n'), reset: false };
+}
+
+export async function readOutputWithCursor(
+  session: Session,
+  lines: number,
+  cursor?: string,
+): Promise<{ text: string; cursor: string; reset: boolean }> {
+  const entry = cursor ? cursorStore.get(cursor) : undefined;
+  if (!entry || entry.sessionId !== session.id) {
+    const text = await readOutput(session, lines);
+    const id = newCursorId();
+    cursorStore.set(id, { sessionId: session.id, text });
+    return { text, cursor: id, reset: true };
+  }
+  const cur = await readOutput(session, lines);
+  const delta = computeDelta(entry.text, cur);
+  entry.text = cur;
+  return { text: delta.text, cursor: cursor as string, reset: delta.reset };
+}
+
 export async function waitSession(
   session: Session,
   input: { timeoutMs?: number; states?: string[] },
@@ -913,9 +1059,62 @@ export async function focusSession(
   return { focused: true, id: session.id, workspaceId: session.workspaceId, paneId: session.paneId, name: session.name };
 }
 
-export async function closeSession(store: SessionStore, session: Session): Promise<void> {
-  await runHerdr(['workspace', 'close', session.workspaceId], 30000);
+/**
+ * Close a session. Worktree sessions go through `worktree remove`, which
+ * deletes the checkout but keeps the branch; the bridge never deletes the
+ * branch (it may hold agent commits). A dirty checkout fails removal with
+ * dirty_worktree_requires_force, so fall back to closing the workspace and
+ * keep the checkout plus branch on disk. Any other removal failure keeps
+ * the record so the caller can retry.
+ */
+export async function closeSession(
+  store: SessionStore,
+  session: Session,
+): Promise<{ worktreeRemoved?: boolean }> {
+  let worktreeRemoved: boolean | undefined;
+  if (session.worktree) {
+    try {
+      await runHerdr(['worktree', 'remove', '--workspace', session.workspaceId], 30000);
+      worktreeRemoved = true;
+    } catch (removeErr) {
+      const code = removeErr instanceof HerdrError ? removeErr.code : undefined;
+      if (code !== 'dirty_worktree_requires_force') throw removeErr;
+      await runHerdr(['workspace', 'close', session.workspaceId], 30000);
+      worktreeRemoved = false;
+    }
+  } else {
+    await runHerdr(['workspace', 'close', session.workspaceId], 30000);
+  }
+  evictSessionCursors(session.id);
   store.remove(session.id);
+  return worktreeRemoved !== undefined ? { worktreeRemoved } : {};
+}
+
+/** Drop tracked sessions whose herdr workspace no longer exists (for
+ * example after a herdr server restart). Any failure is a no-op. */
+export async function reconcileSessions(store: SessionStore): Promise<string[]> {
+  let live: Set<string>;
+  try {
+    const result = await runHerdr(['workspace', 'list'], 10000);
+    const workspaces = Array.isArray(result) ? result : asRecord(result)?.workspaces;
+    if (!Array.isArray(workspaces)) return [];
+    live = new Set();
+    for (const entry of workspaces) {
+      const id = pick(asRecord(entry), ['workspace_id', 'workspaceId']);
+      if (id) live.add(String(id));
+    }
+  } catch {
+    return [];
+  }
+  const dropped: string[] = [];
+  for (const session of [...store.sessions]) {
+    if (!live.has(session.workspaceId)) {
+      evictSessionCursors(session.id);
+      store.remove(session.id);
+      dropped.push(session.id);
+    }
+  }
+  return dropped;
 }
 
 /** Best-effort live agent info; never fails the request. */

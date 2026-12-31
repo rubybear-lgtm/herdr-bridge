@@ -2,8 +2,8 @@
 // No network beyond loopback, no real herdr server.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, existsSync, statSync, writeFileSync, utimesSync } from 'node:fs';
+import { spawn, execSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, existsSync, statSync, writeFileSync, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -1140,4 +1140,298 @@ test('omp agent_prompt_stalled converts to submitted result; claude stall stays 
     await deleteSession(omp.body.id);
     await deleteSession(claude.body.id);
   }
+});
+
+function makeGitRepo(dir) {
+  execSync(`git init -q ${dir}`);
+  writeFileSync(path.join(dir, 'README.md'), 'hi\n');
+  execSync(`git -C ${dir} -c user.email=test@example.com -c user.name=Test add -A`);
+  execSync(`git -C ${dir} -c user.email=test@example.com -c user.name=Test commit -q -m init`);
+}
+
+async function mcpCall(payload) {
+  const res = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: payload }),
+  });
+  return res.json();
+}
+
+test('output cursor: snapshot, delta, empty, bogus reset, MCP fields', async () => {
+  const { status, body: session } = await createSession({ kind: 'omp', cwd: tmp, label: 'cur-probe' });
+  assert.equal(status, 201);
+  const out1res = await fetch(`${base}/v1/sessions/${session.id}/output?lines=10`, { headers: auth });
+  assert.equal(out1res.status, 200);
+  const out1 = await out1res.json();
+  assert.equal(out1.reset, true);
+  assert.match(out1.cursor, /^cur_[0-9a-f]{12}$/);
+  assert.ok(out1.text.includes('fake output for cur-probe'));
+
+  const prompt = await fetch(`${base}/v1/sessions/${session.id}/prompt`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ text: 'one' }),
+  });
+  assert.equal(prompt.status, 200);
+
+  const out2 = await (
+    await fetch(`${base}/v1/sessions/${session.id}/output?lines=10&cursor=${out1.cursor}`, { headers: auth })
+  ).json();
+  assert.equal(out2.reset, false);
+  assert.equal(out2.cursor, out1.cursor);
+  assert.ok(out2.text.includes('prompt-line-1'), 'delta carries the new prompt line');
+  assert.ok(!out2.text.startsWith('fake output'), 'delta does not repeat the earlier snapshot');
+
+  const out3 = await (
+    await fetch(`${base}/v1/sessions/${session.id}/output?lines=10&cursor=${out1.cursor}`, { headers: auth })
+  ).json();
+  assert.equal(out3.text, '');
+  assert.equal(out3.reset, false);
+
+  const bogus = await (
+    await fetch(`${base}/v1/sessions/${session.id}/output?lines=10&cursor=cur_nope`, { headers: auth })
+  ).json();
+  assert.equal(bogus.reset, true);
+  assert.ok(bogus.text.includes('fake output for cur-probe'));
+  assert.ok(bogus.text.includes('prompt-line-1'));
+
+  const mcp = await mcpCall({
+    name: 'herdr_read_output',
+    arguments: { id: session.id, lines: 10, cursor: out1.cursor },
+  });
+  const sc = mcp.result.structuredContent;
+  assert.ok(sc, 'MCP read_output carries structuredContent');
+  assert.equal(typeof sc.text, 'string');
+  assert.equal(typeof sc.cursor, 'string');
+  assert.equal(typeof sc.reset, 'boolean');
+
+  await deleteSession(session.id);
+});
+
+test('worktree session: branch/path/cwd derivation, close removes worktree, MCP close shape', async () => {
+  const repo = path.join(tmp, 'wt-repo');
+  makeGitRepo(repo);
+  const toplevel = execSync(`git -C ${repo} rev-parse --show-toplevel`).toString().trim();
+  const { status, body: session } = await createSession({
+    kind: 'omp',
+    cwd: repo,
+    worktree: true,
+    label: 'wt-probe',
+  });
+  assert.equal(status, 201, JSON.stringify(session));
+  assert.equal(session.worktree.branch, 'herdr/wt-probe');
+  assert.equal(session.worktree.repoRoot, toplevel);
+  assert.equal(session.worktree.path, `${toplevel}-herdr-wt-probe`);
+  assert.equal(session.cwd, session.worktree.path);
+
+  const creates = fakeLog().filter((a) => a[0] === 'worktree' && a[1] === 'create');
+  assert.ok(
+    creates.some(
+      (a) =>
+        a[a.indexOf('--branch') + 1] === 'herdr/wt-probe' &&
+        a[a.indexOf('--path') + 1] === `${toplevel}-herdr-wt-probe`,
+    ),
+    'fake log shows worktree create with --branch/--path',
+  );
+
+  await deleteSession(session.id);
+  const removes = fakeLog().filter((a) => a[0] === 'worktree' && a[1] === 'remove');
+  assert.ok(
+    removes.some((a) => a[a.indexOf('--workspace') + 1] === session.workspaceId),
+    'fake log shows worktree remove for the session workspace',
+  );
+
+  const second = await createSession({ kind: 'omp', cwd: repo, worktree: true, label: 'wt-probe2' });
+  assert.equal(second.status, 201, JSON.stringify(second.body));
+  const mcp = await mcpCall({
+    name: 'herdr_close_session',
+    arguments: { id: second.body.id },
+  });
+  const sc = mcp.result.structuredContent;
+  assert.equal(sc.closed, true);
+  assert.equal(sc.worktree.branch, 'herdr/wt-probe2');
+  assert.equal(sc.worktree.path, `${toplevel}-herdr-wt-probe2`);
+  assert.equal(sc.worktree.removed, true);
+});
+
+test('worktree dirty close falls back to workspace close and drops the record', async () => {
+  const repo = path.join(tmp, 'wt-dirty-repo');
+  makeGitRepo(repo);
+  const { status, body: session } = await createSession({
+    kind: 'omp',
+    cwd: repo,
+    worktree: true,
+    label: 'wt-dirty',
+  });
+  assert.equal(status, 201, JSON.stringify(session));
+  await deleteSession(session.id);
+
+  const log = fakeLog();
+  const removeIdx = log.findIndex(
+    (a) => a[0] === 'worktree' && a[1] === 'remove' && a.includes(session.workspaceId),
+  );
+  assert.ok(removeIdx >= 0, 'worktree remove attempted');
+  const closeIdx = log.findIndex(
+    (a, i) => i > removeIdx && a[0] === 'workspace' && a[1] === 'close' && a[2] === session.workspaceId,
+  );
+  assert.ok(closeIdx > removeIdx, 'workspace close fallback follows the failed remove');
+
+  const gone = await fetch(`${base}/v1/sessions/${session.id}`, { headers: auth });
+  assert.equal(gone.status, 404);
+});
+
+async function spawnDedicated(envExtra) {
+  const port = await freePort();
+  const child = spawn(process.execPath, [serverTs], {
+    cwd: root,
+    env: {
+      ...process.env,
+      HERDR_BIN: fakeHerdr,
+      FAKE_HERDR_LOG: logFile,
+      HERDR_BRIDGE_TOKEN: TOKEN,
+      HERDR_BRIDGE_OMP_BIN: fakeOmp,
+      HERDR_BRIDGE_ROOTS: tmp,
+      HERDR_BRIDGE_PORT: String(port),
+      ...envExtra,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const childBase = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 10000;
+  let healthy = false;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${childBase}/healthz`);
+      if (res.ok) { healthy = true; break; }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(healthy, 'dedicated server becomes healthy');
+  return { child, childBase };
+}
+
+test('HERDR_BRIDGE_MAX_SESSIONS caps creates with 429 until a slot frees', async () => {
+  const { child, childBase } = await spawnDedicated({
+    HERDR_BRIDGE_MAX_SESSIONS: '1',
+    HERDR_BRIDGE_STATE_FILE: path.join(tmp, 'max-test', 'sessions.json'),
+    HERDR_BRIDGE_TOKENS_FILE: path.join(tmp, 'max-test', 'tokens.json'),
+    HERDR_BRIDGE_AUDIT_LOG: path.join(tmp, 'max-test', 'audit.log'),
+  });
+  try {
+    const mk = (label) =>
+      fetch(`${childBase}/v1/sessions`, {
+        method: 'POST',
+        headers: auth,
+        body: JSON.stringify({ kind: 'omp', cwd: tmp, label }),
+      });
+    const first = await mk('cap-one');
+    assert.equal(first.status, 201);
+    const firstBody = await first.json();
+
+    const second = await mk('cap-two');
+    assert.equal(second.status, 429);
+    const secondBody = await second.json();
+    assert.equal(secondBody.error.code, 'max_sessions_reached');
+
+    const del = await fetch(`${childBase}/v1/sessions/${firstBody.id}`, { method: 'DELETE', headers: auth });
+    assert.equal(del.status, 204);
+
+    const third = await mk('cap-three');
+    assert.equal(third.status, 201);
+    const thirdBody = await third.json();
+    await fetch(`${childBase}/v1/sessions/${thirdBody.id}`, { method: 'DELETE', headers: auth });
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+test('boot reconcile drops sessions whose workspace is gone and audits reconcile_drop', async () => {
+  const dir = path.join(tmp, 'reconcile-test');
+  mkdirSync(dir, { recursive: true });
+  const state2 = path.join(dir, 'sessions.json');
+  const nowIso = new Date().toISOString();
+  writeFileSync(
+    state2,
+    JSON.stringify(
+      [
+        {
+          id: 'sess-ghost1',
+          name: 'ghost',
+          kind: 'omp',
+          mode: 'plain',
+          cwd: tmp,
+          label: 'ghost',
+          workspaceId: 'w-gone',
+          paneId: 'w-gone:p1',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+      null,
+      2,
+    ) + '\n',
+  );
+  const audit2 = path.join(dir, 'audit.log');
+  const { child, childBase } = await spawnDedicated({
+    HERDR_BRIDGE_STATE_FILE: state2,
+    HERDR_BRIDGE_TOKENS_FILE: path.join(dir, 'tokens.json'),
+    HERDR_BRIDGE_AUDIT_LOG: audit2,
+  });
+  try {
+    const deadline = Date.now() + 5000;
+    let sessions = null;
+    while (Date.now() < deadline) {
+      const res = await fetch(`${childBase}/v1/sessions`, { headers: auth });
+      const body = await res.json();
+      sessions = body.sessions;
+      if (Array.isArray(sessions) && sessions.length === 0) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.deepEqual(sessions, [], 'ghost session reconciled away at boot');
+
+    let content = '';
+    const auditDeadline = Date.now() + 5000;
+    while (Date.now() < auditDeadline) {
+      if (existsSync(audit2)) {
+        content = readFileSync(audit2, 'utf8');
+        if (content.includes('reconcile_drop') && content.includes('sess-ghost1')) break;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.ok(content.includes('reconcile_drop'), 'audit records reconcile_drop');
+    assert.ok(content.includes('sess-ghost1'), 'audit records the dropped session id');
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+test('output cursor on a redraw pane: middle lines delta, repeated STATUS tail excluded', async () => {
+  const { status, body: session } = await createSession({ kind: 'omp', cwd: tmp, label: 'redraw-probe' });
+  assert.equal(status, 201);
+  const first = await (
+    await fetch(`${base}/v1/sessions/${session.id}/output?lines=10`, { headers: auth })
+  ).json();
+  assert.equal(first.reset, true);
+  assert.match(first.cursor, /^cur_[0-9a-f]{12}$/);
+  assert.ok(first.text.includes('fake output for redraw-probe'));
+  assert.ok(first.text.includes('STATUS LINE'));
+
+  const prompt = await fetch(`${base}/v1/sessions/${session.id}/prompt`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ text: 'one' }),
+  });
+  assert.equal(prompt.status, 200);
+
+  const delta = await (
+    await fetch(`${base}/v1/sessions/${session.id}/output?lines=10&cursor=${first.cursor}`, { headers: auth })
+  ).json();
+  assert.equal(delta.reset, false);
+  assert.equal(delta.cursor, first.cursor);
+  assert.ok(delta.text.includes('prompt-line-1'), 'delta carries the inserted prompt line');
+  assert.ok(!delta.text.includes('STATUS LINE'), 'repeated status tail is excluded from the delta');
+  assert.ok(!delta.text.includes('fake output'), 'dropped head line is not re-sent');
+
+  await deleteSession(session.id);
 });

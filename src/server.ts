@@ -17,8 +17,9 @@ import {
   listModels,
   liveInfo,
   promptSession,
-  readOutput,
+  readOutputWithCursor,
   reapExpiredSessions,
+  reconcileSessions,
   requireSession,
   sendKeys,
   startSession,
@@ -430,8 +431,13 @@ const server = http.createServer(async (req, res) => {
         }
         if (method === 'GET' && action === 'output' && segments.length === 4) {
           const session = requireSession(store, id);
-          const text = await readOutput(session, clampLines(url.searchParams.get('lines')));
-          sendJson(res, 200, { text });
+          const cursorParam = url.searchParams.get('cursor');
+          const out = await readOutputWithCursor(
+            session,
+            clampLines(url.searchParams.get('lines')),
+            cursorParam ? cursorParam : undefined,
+          );
+          sendJson(res, 200, { text: out.text, cursor: out.cursor, reset: out.reset });
           return;
         }
         if (method === 'POST' && action === 'wait' && segments.length === 4) {
@@ -521,6 +527,21 @@ function main(): void {
   // Hard-coded loopback bind. Never 0.0.0.0; no env override widens this.
   server.listen(port, '127.0.0.1', () => {
     console.log(`herdr-bridge listening on http://127.0.0.1:${port} (state: ${stateFilePath()})`);
+    if (store.sessions.length > 0) {
+      void reconcileSessions(store)
+        .then((dropped) => {
+          for (const sessionId of dropped) {
+            writeAudit({
+              ts: new Date().toISOString(),
+              token: 'system',
+              action: 'reconcile_drop',
+              sessionId,
+              result: 'orphaned',
+            });
+          }
+        })
+        .catch(() => {});
+    }
   });
 }
 
