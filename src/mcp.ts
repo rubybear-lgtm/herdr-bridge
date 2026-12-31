@@ -8,6 +8,7 @@ import {
   closeSession,
   focusSession,
   herdrStatus,
+  listModels,
   liveInfo,
   promptSession,
   readOutput,
@@ -57,9 +58,17 @@ export const TOOLS = [
         ttlMs: num,
         focus: bool,
         agentArgs: { type: 'array', items: str },
+        model: str,
+        intent: { type: 'string', enum: ['fast', 'balanced', 'deep'] },
       },
       ['kind', 'cwd'],
     ),
+  },
+  {
+    name: 'herdr_list_models',
+    description:
+      'Discover models for a kind. omp queries the local omp catalog, excludes models banned by the OMP model policy (counted in excludedByPolicy), and annotates allowed; other kinds return an empty list with a note. Optional q filters by substring over provider, id, selector, and name.',
+    inputSchema: schema({ kind: str, q: str }, []),
   },
   {
     name: 'herdr_list_sessions',
@@ -127,6 +136,11 @@ async function callTool(store: SessionStore, name: string, args: Record<string, 
         ...(promptResult !== undefined ? { prompt: promptResult } : {}),
       };
     }
+    case 'herdr_list_models':
+      return listModels(
+        typeof args.kind === 'string' ? args.kind : 'omp',
+        typeof args.q === 'string' ? args.q : typeof args.query === 'string' ? args.query : undefined,
+      );
     case 'herdr_list_sessions': {
       const sessions = [];
       for (const s of store.sessions) sessions.push({ ...s, liveState: (await liveInfo(s)).state });

@@ -13,6 +13,7 @@ import {
   closeSession,
   focusSession,
   herdrStatus,
+  listModels,
   liveInfo,
   promptSession,
   readOutput,
@@ -329,6 +330,18 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && segments.length === 2 && segments[1] === 'status') {
       sendJson(res, 200, await herdrStatus());
+      return;
+    }
+
+    if (method === 'GET' && segments.length === 2 && segments[1] === 'models') {
+      sendJson(
+        res,
+        200,
+        await listModels(
+          url.searchParams.get('kind') ?? 'omp',
+          url.searchParams.get('q') ?? undefined,
+        ),
+      );
       return;
     }
 

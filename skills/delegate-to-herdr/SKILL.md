@@ -33,6 +33,7 @@ agent's own context unless you pass that context in the task text.
    - `focus: true` only when a human watching the classic herdr TUI should
      be brought to this session. Focus does not create terminals in the
      separate herdr-core (`hc`) app; bridge sessions are invisible there.
+   - Omit model unless the human asked. Prefer intent over fuzzy over exact pin. Never store exact model IDs in saved prompts. Check herdr_list_models in the same session of work if a specific capability is needed. On OMP, never request Anthropic, OpenAI, or Gemini models; the bridge rejects them with `model_policy_blocked`. Use intent, or fuzzy Chinese (DeepSeek, Qwen, GLM, Kimi, MiniMax) or Muse names instead.
 3. Poll progress with `herdr_wait` (until idle/blocked states) and
    `herdr_read_output` to read what the local agent produced.
 4. Send follow-ups with `herdr_prompt`; use `herdr_send_keys` only for raw

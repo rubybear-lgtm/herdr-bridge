@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fakeHerdr = path.join(root, 'tests', 'fixtures', 'fake-herdr.mjs');
+const fakeOmp = path.join(root, 'tests', 'fixtures', 'fake-omp.mjs');
 const serverTs = path.join(root, 'src', 'server.ts');
 
 let server;
@@ -22,6 +23,8 @@ let stateFile;
 let tokensFile;
 let auditLogFile;
 let claudeConfigFile;
+let ompLogFile;
+let aliasesFile;
 const TOKEN = 'test-token';
 
 async function freePort() {
@@ -35,6 +38,27 @@ async function freePort() {
 function fakeLog() {
   if (!existsSync(logFile)) return [];
   return readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l).argv);
+}
+
+async function createSession(payload) {
+  const res = await fetch(`${base}/v1/sessions`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify(payload),
+  });
+  const body = await res.json().catch(() => ({}));
+  return { status: res.status, body };
+}
+
+async function deleteSession(id) {
+  const res = await fetch(`${base}/v1/sessions/${id}`, { method: 'DELETE', headers: auth });
+  assert.equal(res.status, 204);
+}
+
+function agentStartFor(name) {
+  const starts = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'start' && a[2] === name);
+  assert.equal(starts.length, 1, `exactly one agent start for ${name}`);
+  return starts[0];
 }
 
 async function waitForHealthz() {
@@ -56,6 +80,15 @@ before(async () => {
   tokensFile = path.join(tmp, 'tokens.json');
   auditLogFile = path.join(tmp, 'audit.log');
   claudeConfigFile = path.join(tmp, 'claude.json');
+  ompLogFile = path.join(tmp, 'fake-omp.log');
+  aliasesFile = path.join(tmp, 'model-aliases.json');
+  writeFileSync(
+    aliasesFile,
+    JSON.stringify({
+      aliases: { cheap: 'deepseek-v4-flash', badop: 'claude-opus-5-5' },
+      intents: { fast: 'cheap' },
+    }),
+  );
   writeFileSync(
     tokensFile,
     JSON.stringify({
@@ -86,7 +119,10 @@ before(async () => {
       HERDR_BRIDGE_AUDIT_LOG: auditLogFile,
       HERDR_BRIDGE_CLAUDE_CONFIG: claudeConfigFile,
       HERDR_BRIDGE_REAP_INTERVAL_MS: '200',
+      HERDR_BRIDGE_OMP_BIN: fakeOmp,
+      HERDR_BRIDGE_MODEL_ALIASES_FILE: aliasesFile,
       FAKE_HERDR_LOG: logFile,
+      FAKE_OMP_LOG: ompLogFile,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -429,4 +465,230 @@ test('claude trust preflight warns for untrusted folder, omp does not', async ()
     const del = await fetch(`${base}/v1/sessions/${s.id}`, { method: 'DELETE', headers: auth });
     assert.equal(del.status, 204);
   }
+});
+
+test('model: omp banned fuzzy model is blocked before workspace creation', async () => {
+  const createsBefore = fakeLog().filter((a) => a[0] === 'workspace' && a[1] === 'create').length;
+  const { status, body } = await createSession({
+    kind: 'omp',
+    cwd: tmp,
+    label: 'model-opus-blocked',
+    model: 'opus',
+  });
+  assert.equal(status, 400);
+  assert.equal(body.error.code, 'model_policy_blocked');
+  const createsAfter = fakeLog().filter((a) => a[0] === 'workspace' && a[1] === 'create');
+  assert.equal(createsAfter.length, createsBefore, 'no workspace created for a policy-blocked model');
+  assert.ok(
+    !createsAfter.some((a) => a.includes('model-opus-blocked')),
+    'no workspace create argv for the blocked label',
+  );
+});
+
+test('model: omp banned alias target is blocked by policy', async () => {
+  const { status, body } = await createSession({
+    kind: 'omp',
+    cwd: tmp,
+    label: 'model-bad-alias',
+    model: 'badop',
+  });
+  assert.equal(status, 400);
+  assert.equal(body.error.code, 'model_policy_blocked');
+});
+
+test('model: omp banned model via agentArgs override is blocked by policy', async () => {
+  const { status, body } = await createSession({
+    kind: 'omp',
+    cwd: tmp,
+    label: 'model-bad-override',
+    agentArgs: ['--model', 'claude-opus-5-5'],
+  });
+  assert.equal(status, 400);
+  assert.equal(body.error.code, 'model_policy_blocked');
+  const ws = fakeLog().filter(
+    (a) => a[0] === 'workspace' && a[1] === 'create' && a.includes('model-bad-override'),
+  );
+  assert.equal(ws.length, 0, 'no workspace created for a policy-blocked start');
+});
+
+test('model: omp fuzzy allowed model reaches agent start as --model', async () => {
+  const { status, body: session } = await createSession({
+    kind: 'omp',
+    cwd: tmp,
+    label: 'model-fuzzy',
+    model: 'flash',
+  });
+  try {
+    assert.equal(status, 201);
+    const start = agentStartFor(session.name);
+    const i = start.indexOf('--model');
+    assert.ok(i >= 0, 'agent start carries --model');
+    assert.equal(start[i + 1], 'flash');
+    assert.ok(
+      !session.warnings || !session.warnings.some((w) => w.startsWith('model_not_found')),
+      'fuzzy flash hits the fake catalog',
+    );
+  } finally {
+    await deleteSession(session.id);
+  }
+});
+
+test('model: omp intent fast expands through aliases to a concrete model', async () => {
+  const { status, body: session } = await createSession({
+    kind: 'omp',
+    cwd: tmp,
+    label: 'model-intent-fast',
+    intent: 'fast',
+  });
+  try {
+    assert.equal(status, 201);
+    const start = agentStartFor(session.name);
+    const i = start.indexOf('--model');
+    assert.ok(i >= 0, 'agent start carries --model');
+    assert.equal(start[i + 1], 'deepseek-v4-flash');
+  } finally {
+    await deleteSession(session.id);
+  }
+});
+
+test('model: omp undefined intent warns and starts without --model', async () => {
+  const { status, body: session } = await createSession({
+    kind: 'omp',
+    cwd: tmp,
+    label: 'model-intent-deep',
+    intent: 'deep',
+  });
+  try {
+    assert.equal(status, 201);
+    assert.ok(
+      Array.isArray(session.warnings) && session.warnings.includes('intent_undefined:deep'),
+      'undefined intent warning present',
+    );
+    const start = agentStartFor(session.name);
+    assert.ok(!start.includes('--model'), 'no --model flag for undefined intent');
+  } finally {
+    await deleteSession(session.id);
+  }
+});
+
+test('model: omp unknown model warns model_not_found but still creates', async () => {
+  const { status, body: session } = await createSession({
+    kind: 'omp',
+    cwd: tmp,
+    label: 'model-unknown',
+    model: 'nonexistent-xyz-123',
+  });
+  try {
+    assert.equal(status, 201);
+    assert.ok(
+      Array.isArray(session.warnings) &&
+        session.warnings.includes('model_not_found:nonexistent-xyz-123'),
+      'model_not_found warning present',
+    );
+  } finally {
+    await deleteSession(session.id);
+  }
+});
+
+test('model: claude model passes through with no omp preflight warning', async () => {
+  const { status, body: session } = await createSession({
+    kind: 'claude',
+    cwd: tmp,
+    label: 'model-claude',
+    model: 'sonnet',
+  });
+  try {
+    assert.equal(status, 201);
+    const start = agentStartFor(session.name);
+    const i = start.indexOf('--model');
+    assert.ok(i >= 0, 'agent start carries --model');
+    assert.equal(start[i + 1], 'sonnet');
+    const warnings = session.warnings ?? [];
+    assert.ok(
+      !warnings.some((w) => w.startsWith('model_not_found') || w === 'model_check_failed'),
+      'no omp preflight warnings for claude',
+    );
+  } finally {
+    await deleteSession(session.id);
+  }
+});
+
+test('model: explicit agentArgs --model overrides resolved model exactly once', async () => {
+  const { status, body: session } = await createSession({
+    kind: 'omp',
+    cwd: tmp,
+    label: 'model-override',
+    model: 'opus',
+    agentArgs: ['--model', 'flash'],
+  });
+  try {
+    assert.equal(status, 201);
+    const start = agentStartFor(session.name);
+    const modelFlags = start.filter((a) => a === '--model');
+    assert.equal(modelFlags.length, 1, 'exactly one --model in agent start argv');
+    assert.equal(start[start.indexOf('--model') + 1], 'flash');
+  } finally {
+    await deleteSession(session.id);
+  }
+});
+
+test('models: GET /v1/models filters, claude note, and MCP herdr_list_models', async () => {
+  const flashRes = await fetch(`${base}/v1/models?kind=omp&q=flash`, { headers: auth });
+  assert.equal(flashRes.status, 200);
+  const flash = await flashRes.json();
+  assert.equal(flash.kind, 'omp');
+  assert.ok(Array.isArray(flash.models) && flash.models.length > 0, 'flash models present');
+  assert.ok(
+    flash.models.some((m) => m.id === 'deepseek-v4-flash'),
+    'deepseek-v4-flash present',
+  );
+  for (const m of flash.models) {
+    const haystack = `${m.provider} ${m.id} ${m.selector} ${m.name}`.toLowerCase();
+    assert.ok(haystack.includes('flash'), `model ${m.id} matches flash`);
+  }
+
+  const opusRes = await fetch(`${base}/v1/models?kind=omp&q=opus`, { headers: auth });
+  assert.equal(opusRes.status, 200);
+  const opus = await opusRes.json();
+  assert.deepEqual(opus.models, [], 'banned opus models excluded from discovery');
+  assert.ok(opus.excludedByPolicy >= 1, 'excludedByPolicy counts the banned opus hit');
+
+  const allRes = await fetch(`${base}/v1/models?kind=omp`, { headers: auth });
+  assert.equal(allRes.status, 200);
+  const all = await allRes.json();
+  assert.ok(all.excludedByPolicy >= 1, 'default list reports policy exclusions');
+  for (const m of all.models) {
+    assert.equal(m.allowed, true, `returned model ${m.id} is policy-allowed`);
+    assert.notEqual(m.provider, 'antigravity-cli', 'no antigravity entries in default list');
+    assert.ok(!`${m.provider} ${m.id}`.toLowerCase().includes('openai'), 'no openai entries in default list');
+  }
+
+  const claudeRes = await fetch(`${base}/v1/models?kind=claude`, { headers: auth });
+  assert.equal(claudeRes.status, 200);
+  const claudeBody = await claudeRes.json();
+  assert.deepEqual(claudeBody.models, []);
+  assert.ok(typeof claudeBody.note === 'string' && claudeBody.note.includes('omp'), 'claude note present');
+
+  async function rpc(payload) {
+    const res = await fetch(`${base}/mcp`, { method: 'POST', headers: auth, body: JSON.stringify(payload) });
+    return { status: res.status, body: await res.json() };
+  }
+  const list = await rpc({ jsonrpc: '2.0', id: 90, method: 'tools/list', params: {} });
+  const names = list.body.result.tools.map((t) => t.name);
+  assert.ok(names.includes('herdr_list_models'), 'tools/list includes herdr_list_models');
+  const startTool = list.body.result.tools.find((t) => t.name === 'herdr_start_session');
+  assert.ok(startTool.inputSchema.properties.model, 'start schema has model');
+  assert.deepEqual(startTool.inputSchema.properties.intent.enum, ['fast', 'balanced', 'deep']);
+
+  const call = await rpc({
+    jsonrpc: '2.0',
+    id: 91,
+    method: 'tools/call',
+    params: { name: 'herdr_list_models', arguments: { kind: 'omp', q: 'opus' } },
+  });
+  assert.equal(call.status, 200);
+  const text = call.body.result.content[0].text;
+  const listed = JSON.parse(text);
+  assert.deepEqual(listed.models, [], 'MCP list models excludes banned opus models');
+  assert.ok(listed.excludedByPolicy >= 1, 'MCP excludedByPolicy counts the banned opus hit');
 });

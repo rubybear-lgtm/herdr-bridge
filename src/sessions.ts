@@ -7,7 +7,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { HerdrError, runHerdr, runHerdrText, spawnHerdrServer } from './herdr.ts';
+import { HerdrError, runBinaryText, runHerdr, runHerdrText, spawnHerdrServer } from './herdr.ts';
 
 export interface KindDef {
   kind: string;
@@ -38,6 +38,8 @@ export interface Session {
   expiresAt?: string;
 }
 
+export type Intent = 'fast' | 'balanced' | 'deep';
+
 export interface StartSessionInput {
   kind: string;
   cwd: string;
@@ -50,6 +52,8 @@ export interface StartSessionInput {
   ttlMs?: number;
   agentArgs?: string[];
   focus?: boolean;
+  model?: string;
+  intent?: Intent;
 }
 
 export class HttpError extends Error {
@@ -110,6 +114,238 @@ export function stateFilePath(): string {
     process.env.HERDR_BRIDGE_STATE_FILE ||
     path.join(os.homedir(), '.local', 'state', 'herdr-bridge', 'sessions.json')
   );
+}
+
+export function ompBin(): string {
+  return process.env.HERDR_BRIDGE_OMP_BIN || 'omp';
+}
+
+// Clients send intent or a fuzzy model name; exact pins are brittle as
+// catalogs churn. Resolution happens here, on the bridge box at launch,
+// so the durable contract is the owner's alias file, not a model ID
+// stored in a remote client's prompt or config.
+export function modelAliasesPath(): string {
+  return (
+    process.env.HERDR_BRIDGE_MODEL_ALIASES_FILE ||
+    path.join(path.dirname(stateFilePath()), 'model-aliases.json')
+  );
+}
+
+interface ModelAliases {
+  aliases: Record<string, string>;
+  intents: Record<string, string>;
+}
+
+function stringMap(v: unknown): Record<string, string> {
+  const rec = asRecord(v);
+  if (!rec) return {};
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(rec)) {
+    if (typeof val === 'string') out[k] = val;
+  }
+  return out;
+}
+
+/** Read the alias file fresh on every start; missing/corrupt means empty. */
+function loadModelAliases(): ModelAliases {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(modelAliasesPath(), 'utf8'));
+    const rec = asRecord(parsed);
+    return { aliases: stringMap(rec?.aliases), intents: stringMap(rec?.intents) };
+  } catch {
+    return { aliases: {}, intents: {} };
+  }
+}
+
+export function resolveModel(input: {
+  model?: string;
+  intent?: string;
+}): { resolved?: string; warnings: string[] } {
+  const warnings: string[] = [];
+  const { aliases, intents } = loadModelAliases();
+  if (input.model) {
+    // One level only: an alias target is never re-expanded.
+    return { resolved: aliases[input.model] ?? input.model, warnings };
+  }
+  if (input.intent) {
+    const raw = intents[input.intent];
+    if (raw === undefined) {
+      warnings.push(`intent_undefined:${input.intent}`);
+      return { warnings };
+    }
+    return { resolved: aliases[raw] ?? raw, warnings };
+  }
+  return { warnings };
+}
+
+function agentArgsHasModel(agentArgs: string[] | undefined): boolean {
+  return !!agentArgs?.some((a) => a === '--model' || a.startsWith('--model='));
+}
+
+function agentArgsModelValue(agentArgs: string[] | undefined): string | undefined {
+  if (!agentArgs) return undefined;
+  for (let i = 0; i < agentArgs.length; i++) {
+    const a = agentArgs[i];
+    if (a === '--model') return agentArgs[i + 1];
+    if (a.startsWith('--model=')) return a.slice('--model='.length);
+  }
+  return undefined;
+}
+
+// OMP-only model policy: OMP sessions may use Chinese models (DeepSeek,
+// Qwen, GLM, Kimi, MiniMax) or Muse (Meta muse-ember via opencode-go)
+// only. Anthropic, OpenAI, and Gemini families are banned on OMP. Claude-kind
+// sessions are exempt (that kind is Anthropic by definition). A session with
+// no resolved model uses omp's own config and is not policed here; owners
+// should align omp modelRoles with this policy separately.
+const BANNED_MODEL_RE = /claude|opus|sonnet|haiku|gpt-|openai|gemini|anthropic|codex/;
+const BANNED_PROVIDERS: Record<string, true> = {
+  anthropic: true,
+  openai: true,
+  'openai-codex': true,
+  google: true,
+  'google-antigravity': true,
+  'antigravity-cli': true,
+};
+
+function isBannedModelText(text: string): boolean {
+  const lower = text.toLowerCase();
+  if (BANNED_MODEL_RE.test(lower)) return true;
+  const provider = lower.split('/')[0]?.trim();
+  return !!provider && BANNED_PROVIDERS[provider] === true;
+}
+
+function isBannedModel(raw: unknown): boolean {
+  const rec = asRecord(raw);
+  if (!rec) return isBannedModelText(String(raw ?? ''));
+  const provider = typeof rec.provider === 'string' ? rec.provider : '';
+  if (provider && BANNED_PROVIDERS[provider.toLowerCase()] === true) return true;
+  const text = [rec.provider, rec.id, rec.selector]
+    .map((v) => (typeof v === 'string' ? v : v == null ? '' : String(v)))
+    .join(' ');
+  return BANNED_MODEL_RE.test(text.toLowerCase());
+}
+
+function modelPolicyError(resolved: string): HttpError {
+  return new HttpError(
+    400,
+    'model_policy_blocked',
+    `OMP model policy blocked "${resolved}": Anthropic, OpenAI, and Gemini models are not allowed on OMP; allowed models are Chinese providers (DeepSeek, Qwen, GLM, Kimi, MiniMax) and Muse`,
+  );
+}
+
+/**
+ * omp-only preflight. Warns (never blocks) when the resolved model is
+ * unknown or the check itself fails; throws model_policy_blocked when the
+ * resolved string or every catalog hit is a banned family.
+ */
+async function modelPreflightWarnings(resolved: string): Promise<string[]> {
+  if (isBannedModelText(resolved)) throw modelPolicyError(resolved);
+  const query = resolved.split('/').pop() || resolved;
+  let hits: unknown[];
+  try {
+    const text = await runBinaryText(ompBin(), ['models', 'find', query, '--json'], 30000);
+    const parsed: unknown = JSON.parse(text);
+    const models = asRecord(parsed)?.models;
+    if (!Array.isArray(models)) return ['model_check_failed'];
+    hits = models;
+  } catch {
+    return ['model_check_failed'];
+  }
+  if (hits.length === 0) return [`model_not_found:${resolved}`];
+  const bannedCount = hits.filter(isBannedModel).length;
+  if (bannedCount === hits.length) throw modelPolicyError(resolved);
+  return bannedCount > 0 ? [`model_policy_matches_banned:${bannedCount}`] : [];
+}
+
+export interface ModelInfo {
+  provider: unknown;
+  id: unknown;
+  selector: unknown;
+  name: unknown;
+  contextWindow: unknown;
+  maxTokens: unknown;
+  thinking: unknown;
+  allowed: boolean;
+}
+
+export interface ListModelsResult {
+  kind: string;
+  models: ModelInfo[];
+  note?: string;
+  excludedByPolicy?: number;
+}
+
+const MODELS_CACHE_TTL_MS = 300000;
+let modelsCache: { at: number; raw: unknown[] } | null = null;
+
+export function clearModelsCache(): void {
+  modelsCache = null;
+}
+
+function normalizeModel(raw: unknown): ModelInfo {
+  const rec = asRecord(raw) ?? {};
+  return {
+    provider: rec.provider ?? null,
+    id: rec.id ?? null,
+    selector: rec.selector ?? null,
+    name: rec.name ?? null,
+    contextWindow: rec.contextWindow ?? null,
+    maxTokens: rec.maxTokens ?? null,
+    thinking: rec.thinking ?? null,
+    allowed: !isBannedModel(raw),
+  };
+}
+
+export async function listModels(kind: string, query?: string): Promise<ListModelsResult> {
+  if (kind !== 'omp') {
+    return {
+      kind,
+      models: [],
+      note: 'model discovery is only available for omp; for claude pass --model through agentArgs/model and rely on claude aliases',
+    };
+  }
+  let raw: unknown[];
+  if (modelsCache && Date.now() - modelsCache.at < MODELS_CACHE_TTL_MS) {
+    raw = modelsCache.raw;
+  } else {
+    let text: string;
+    try {
+      text = await runBinaryText(ompBin(), ['models', 'ls', '--json'], 60000);
+    } catch (err) {
+      throw new HttpError(
+        502,
+        'models_unavailable',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    let models: unknown;
+    try {
+      models = asRecord(JSON.parse(text) as unknown)?.models;
+    } catch {
+      models = undefined;
+    }
+    if (!Array.isArray(models)) {
+      throw new HttpError(502, 'models_unavailable', 'omp models ls returned unparseable output');
+    }
+    raw = models;
+    modelsCache = { at: Date.now(), raw };
+  }
+  const q = query?.trim().toLowerCase();
+  const filtered = raw
+    .map(normalizeModel)
+    .filter((m) => {
+      if (!q) return true;
+      const haystack = [m.provider, m.id, m.selector, m.name]
+        .map((v) => (typeof v === 'string' ? v : v == null ? '' : String(v)))
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  // Policy exclusion counts within the query-filtered set.
+  const excludedByPolicy = filtered.filter((m) => !m.allowed).length;
+  const models = filtered.filter((m) => m.allowed);
+  return { kind, models, excludedByPolicy };
 }
 
 export function allowedRoots(): string[] {
@@ -283,6 +519,9 @@ export async function startSession(
   }
   const cwd = validateCwd(input.cwd);
   const mode: Mode = input.mode === 'poteto' ? 'poteto' : 'plain';
+  // Box-side model/intent resolution; read fresh so owner edits apply now.
+  const { resolved, warnings: modelWarnings } = resolveModel(input);
+  const agentArgsOverrideModel = agentArgsHasModel(input.agentArgs);
 
   // Make Operations Idempotent: a replayed key returns the existing session
   // without creating a second herdr workspace.
@@ -290,9 +529,23 @@ export async function startSession(
     const existing = store.getByIdempotencyKey(input.idempotencyKey);
     if (existing) {
       if (input.focus) await focusSession(existing).catch(() => {});
-      return { session: existing, created: false };
+      return {
+        session: existing,
+        created: false,
+        ...(modelWarnings.length ? { warnings: modelWarnings } : {}),
+      };
     }
   }
+
+  // Fail fast on the OMP model policy, before any workspace is created.
+  // The effective model is checked whatever its source: resolved
+  // model/intent or an explicit agentArgs --model must not bypass policy.
+  const effectiveModel = agentArgsModelValue(input.agentArgs) ?? resolved;
+  if (input.kind === 'omp' && effectiveModel && isBannedModelText(effectiveModel)) {
+    throw modelPolicyError(effectiveModel);
+  }
+  const preflightWarnings =
+    input.kind === 'omp' && effectiveModel ? await modelPreflightWarnings(effectiveModel) : [];
 
   await ensureHerdrServer();
 
@@ -339,8 +592,17 @@ export async function startSession(
     '--timeout',
     String(startTimeoutMs),
   ];
-  if (input.agentArgs && input.agentArgs.length) startArgs.push('--', ...input.agentArgs);
-  const warnings = input.kind === 'claude' ? claudeTrustWarnings(cwd) : [];
+  // Explicit agentArgs --model wins; otherwise resolved model goes first.
+  const effectiveAgentArgs = [
+    ...(resolved && !agentArgsOverrideModel ? ['--model', resolved] : []),
+    ...(input.agentArgs ?? []),
+  ];
+  if (effectiveAgentArgs.length) startArgs.push('--', ...effectiveAgentArgs);
+  const warnings = [
+    ...modelWarnings,
+    ...preflightWarnings,
+    ...(input.kind === 'claude' ? claudeTrustWarnings(cwd) : []),
+  ];
   try {
     await runHerdr(startArgs, startTimeoutMs + 10000);
   } catch (err) {

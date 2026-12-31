@@ -76,6 +76,7 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 | GET | `/healthz` | `{ok, herdr}` probe, no auth |
 | GET | `/v1/status` | herdr status/version text |
 | GET | `/v1/kinds` | agent kinds registry (`claude`, `omp`) |
+| GET | `/v1/models?kind=omp&q=flash` | model discovery (omp catalog; `q` substring filter; other kinds return empty + note) |
 | POST | `/v1/sessions` | create workspace + agent, optional task prompt; 201, 200 on idempotent replay, or 202 when the agent start is blocked (`blocked: true`, session record included) |
 | GET | `/v1/sessions` | tracked sessions with best-effort live state |
 | GET | `/v1/sessions/:id` | one session + live agent info |
@@ -94,7 +95,8 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 | --- | --- |
 | `herdr_status` | herdr reachability + raw status text |
 | `herdr_list_kinds` | kinds registry |
-| `herdr_start_session` | create workspace + agent, optional task (`mode: "poteto"`, `idempotencyKey`, `wait`, `focus`, `ttlMs`) |
+| `herdr_start_session` | create workspace + agent, optional task (`mode: "poteto"`, `idempotencyKey`, `wait`, `focus`, `ttlMs`, `model`, `intent`) |
+| `herdr_list_models` | discover models for a kind (`kind`, `q` substring filter; omp only, other kinds return empty + note) |
 | `herdr_list_sessions` | tracked sessions + live state |
 | `herdr_get_session` | one session + live info |
 | `herdr_prompt` | send a prompt |
@@ -103,6 +105,23 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 | `herdr_send_keys` | send raw keys |
 | `herdr_focus_session` | bring the session front in attached classic herdr TUI clients |
 | `herdr_close_session` | close workspace, drop record |
+
+## Model selection
+
+Remote clients never hardcode provider/model IDs. Resolution happens on the bridge box at session start, so the owner's alias file is the durable contract; exact pins stored in a client prompt go stale as catalogs churn.
+
+- Omit `model` and `intent` to use on-box defaults.
+- `intent: "fast" | "balanced" | "deep"` picks the owner's configured model for that intent.
+- `model: "opus"` is a fuzzy name the agent CLI resolves, or `"provider/model"` for an exact pin.
+- Resolution order: `model` beats `intent`. One level of alias expansion only. An intent resolves through `intents` first, then its target is expanded through `aliases`.
+- The resolved model becomes `--model <resolved>` before `agentArgs` for both kinds. An explicit `agentArgs` `--model` (or `--model=...`) wins and the resolved pair is dropped.
+- Alias file: `HERDR_BRIDGE_MODEL_ALIASES_FILE`, else `<stateDir>/model-aliases.json`. Shape: `{"aliases": {"cheap": "deepseek-v4-flash"}, "intents": {"fast": "cheap"}}`. Read fresh on every start, so owner edits apply immediately. A missing or corrupt file means empty maps.
+- omp-only preflight (the warnings below never block the start; the model policy bullet is the exception): the bridge runs `omp models find <last-segment> --json`. Warnings merge into the start result `warnings` on every path, including blocked 202s:
+  - `model_not_found:<resolved>` when the catalog has no match.
+  - `model_check_failed` when the omp binary is missing, fails, times out, or returns unparseable output.
+  - `intent_undefined:<intent>` when `intent` is set but absent from the alias file; no `--model` flag is sent in that case.
+- OMP model policy: on OMP, only Chinese models (DeepSeek, Qwen, GLM, Kimi, MiniMax) and Muse (Meta muse-ember) are allowed. Anthropic, OpenAI, and Gemini families are banned (`claude|opus|sonnet|haiku|gpt-|openai|gemini|anthropic|codex`, or providers `anthropic`, `openai`, `openai-codex`, `google`, `google-antigravity`, `antigravity-cli`). The check runs on the final resolved string (post-alias) and on omp preflight hits, before any workspace is created: a banned model fails fast with 400 `model_policy_blocked` and creates nothing. Mixed preflight hits that include an allowed model proceed with a `model_policy_matches_banned:<count>` warning. Claude-kind sessions are exempt. A session with no resolved model is not policed; omp's internal role config (`modelRoles`) is owner configuration and should be aligned with this policy separately.
+- Discovery: `GET /v1/models?kind=omp&q=flash` (REST) or `herdr_list_models` (MCP) returns `{kind, models: [{provider, id, selector, name, contextWindow, maxTokens, thinking, allowed}], excludedByPolicy}` from `omp models ls --json`, cached in memory for 5 minutes. `q` is a case-insensitive substring over provider, id, selector, and name. Models banned by the OMP model policy are excluded from the returned list (counted in `excludedByPolicy` within the query-filtered set); returned models carry `allowed: true`. Other kinds return an empty list with an explanatory `note`. A failed omp query returns 502 `models_unavailable`.
 
 ## Security model
 
@@ -135,4 +154,4 @@ Remote agents pay per token. A local Claude Code / OMP session on this machine r
 
 ## Configuration
 
-See `.env.example`. `HERDR_BRIDGE_PORT` (7717), `HERDR_BRIDGE_ROOTS`, `HERDR_BRIDGE_STATE_FILE`, and `HERDR_BIN` are optional. Token and audit paths default under the state directory: `HERDR_BRIDGE_TOKENS_FILE`, `HERDR_BRIDGE_AUDIT_LOG`, `HERDR_BRIDGE_REAP_INTERVAL_MS` (60000), and `HERDR_BRIDGE_CLAUDE_CONFIG` (`~/.claude.json`) override them. For a supervised install, copy `deploy/herdr-bridge.service.example` to `~/.config/systemd/user/` and fill in the token.
+See `.env.example`. `HERDR_BRIDGE_PORT` (7717), `HERDR_BRIDGE_ROOTS`, `HERDR_BRIDGE_STATE_FILE`, and `HERDR_BIN` are optional. Token and audit paths default under the state directory: `HERDR_BRIDGE_TOKENS_FILE`, `HERDR_BRIDGE_AUDIT_LOG`, `HERDR_BRIDGE_REAP_INTERVAL_MS` (60000), and `HERDR_BRIDGE_CLAUDE_CONFIG` (`~/.claude.json`) override them. `HERDR_BRIDGE_MODEL_ALIASES_FILE` overrides the model alias file path (default `<stateDir>/model-aliases.json`) and `HERDR_BRIDGE_OMP_BIN` overrides the omp binary used for model preflight and discovery (default `omp`). For a supervised install, copy `deploy/herdr-bridge.service.example` to `~/.config/systemd/user/` and fill in the token.

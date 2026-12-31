@@ -12,7 +12,8 @@ Every endpoint except `GET /healthz` requires
 | GET | `/healthz` | — (no auth) | `{ok, herdr}` |
 | GET | `/v1/status` | — | `{server, status, version}` (raw herdr text) |
 | GET | `/v1/kinds` | — | `{kinds: [{kind, herdrKind, label}]}` |
-| POST | `/v1/sessions` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, ttlMs?, agentArgs?, focus?}` | session (201; 200 on idempotent replay), plus `prompt` when a task was sent. `focus: true` brings the workspace front in attached classic herdr TUI clients. `ttlMs` (finite, > 0) sets `expiresAt`; expired sessions are reaped. When the agent start is blocked (`agent_not_ready`), returns 202 with the session, `created: true`, `blocked: true`, and `error`, and sends no prompt. Claude creates for untrusted folders add `warnings: ["claude_folder_not_trusted"]` |
+| GET | `/v1/models?kind=omp&q=flash` | `kind?` (default `omp`), `q?` substring filter | `{kind, models: [{provider, id, selector, name, contextWindow, maxTokens, thinking, allowed}], excludedByPolicy}`. OMP policy-banned models are excluded and counted in `excludedByPolicy` (within the query-filtered set). Other kinds return `models: []` plus an explanatory `note`. omp query failure is 502 `models_unavailable` |
+| POST | `/v1/sessions` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, ttlMs?, agentArgs?, focus?, model?, intent?}` | session (201; 200 on idempotent replay), plus `prompt` when a task was sent. `focus: true` brings the workspace front in attached classic herdr TUI clients. `ttlMs` (finite, > 0) sets `expiresAt`; expired sessions are reaped. When the agent start is blocked (`agent_not_ready`), returns 202 with the session, `created: true`, `blocked: true`, and `error`, and sends no prompt. Claude creates for untrusted folders add `warnings: ["claude_folder_not_trusted"]`. Model selection resolves on the bridge box (see below); start results may carry model `warnings` on every path, including blocked 202s |
 | GET | `/v1/sessions` | — | `{sessions: [...]}` with best-effort `liveState` |
 | GET | `/v1/sessions/:id` | — | session + `live` agent info |
 | POST | `/v1/sessions/:id/prompt` | `{text, mode?, wait?, timeoutMs?}` | `{result}` |
@@ -21,6 +22,23 @@ Every endpoint except `GET /healthz` requires
 | POST | `/v1/sessions/:id/keys` | `{keys: [string]}` | `{result}` |
 | POST | `/v1/sessions/:id/focus` | — | `{result}` with `focused: true`; brings workspace and agent pane front in classic TUI clients |
 | DELETE | `/v1/sessions/:id` | — | 204, closes the herdr workspace |
+
+Model params on create: `model` (fuzzy name or `provider/model` pin) wins
+over `intent` (`fast|balanced|deep`). Both resolve on the bridge box through
+`<stateDir>/model-aliases.json` (`HERDR_BRIDGE_MODEL_ALIASES_FILE`) with one
+level of alias expansion, read fresh on every start; see the README model
+selection section for the file shape. The resolved model is passed as
+`--model <resolved>` before `agentArgs`, unless `agentArgs` already sets
+`--model`. Start `warnings` may include `intent_undefined:<intent>`,
+`model_not_found:<resolved>`, `model_check_failed`, and
+`model_policy_matches_banned:<count>`; they appear on success and blocked
+202 responses alike. On `kind: "omp"` only, Anthropic/OpenAI/Gemini models
+are banned: a resolved (post-alias) banned model, or an omp preflight whose
+hits are all banned, fails before any workspace is created with 400
+`model_policy_blocked`. Allowed OMP models are Chinese providers (DeepSeek,
+Qwen, GLM, Kimi, MiniMax) and Muse. Claude-kind creates are exempt, and a
+create with no resolved model is not policed (omp internal `modelRoles` are
+owner config).
 
 `kind` is `claude` or `omp`. `cwd` must be absolute, exist, and sit under
 `HERDR_BRIDGE_ROOTS`. `mode: "poteto"` prepends the poteto-mode pin
@@ -37,7 +55,8 @@ Stateless JSON-RPC 2.0. Methods: `initialize`, `ping`, `tools/list`,
 | --- | --- |
 | `herdr_status` | — |
 | `herdr_list_kinds` | — |
-| `herdr_start_session` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, ttlMs?, agentArgs?, focus?}` (result includes `blocked`/`error` on a blocked start, and `warnings` when non-empty) |
+| `herdr_start_session` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, ttlMs?, agentArgs?, focus?, model?, intent?}` (result includes `blocked`/`error` on a blocked start, and `warnings` when non-empty; OMP policy-banned resolved models fail with `model_policy_blocked` before any workspace is created) |
+| `herdr_list_models` | `{kind?, q?}` (omp catalog with policy-banned models excluded and counted in `excludedByPolicy`; other kinds return empty + `note`) |
 | `herdr_list_sessions` | — |
 | `herdr_get_session` | `{id}` |
 | `herdr_prompt` | `{id, text, mode?, wait?, timeoutMs?}` |

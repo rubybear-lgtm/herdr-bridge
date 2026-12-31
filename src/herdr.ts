@@ -82,6 +82,28 @@ export async function runHerdr(args: string[], timeoutMs?: number): Promise<unkn
   return envelope;
 }
 
+/** Run an arbitrary binary (no shell) and return raw stdout.
+ * Throws HerdrError with code 'binary_failed' or 'binary_timeout'. */
+export function runBinaryText(bin: string, args: string[], timeoutMs = 30000): Promise<string> {
+  const { promise, resolve, reject } = Promise.withResolvers<string>();
+  execFile(
+    bin,
+    args,
+    { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 },
+    (err, stdout, stderr) => {
+      if (!err) {
+        resolve(String(stdout ?? ''));
+        return;
+      }
+      const timedOut = err.killed === true || err.code === 'ETIMEDOUT';
+      const code = timedOut ? 'binary_timeout' : 'binary_failed';
+      const message = String(stderr || err.message || `${bin} failed`).trim();
+      reject(new HerdrError(code, message));
+    },
+  );
+  return promise;
+}
+
 /** Spawn `herdr server` detached so it outlives this process. Best effort. */
 export function spawnHerdrServer(): void {
   try {
