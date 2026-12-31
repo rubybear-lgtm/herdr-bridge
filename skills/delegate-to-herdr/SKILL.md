@@ -33,13 +33,30 @@ agent's own context unless you pass that context in the task text.
    - On OMP sessions, prefer `waitFor` over `wait: true`: herdr has no OMP
      detection manifest, so its `--wait` gate can stall on a prompt that was
      submitted and ran. `waitFor` submits without `--wait` and polls output
-     until your string appears more often than before submit (deadline
-     `timeoutMs`, default 120000; the result gains
-     `waitFor: {match, matched, timedOut}`). Pick a string that does not
-     appear in the prompt text itself (a hash, a generated token, file
-     contents), or pane echo of the prompt can match immediately. Without
-     `waitFor`, prompt without `wait` and poll `herdr_read_output` instead.
-     `waitFor` on a non-omp session is a 400 `validation_error`.
+     until your string appears more often than before submit in settled
+     output (deadline `timeoutMs`, default 120000). Settled means five
+     consecutive identical reads, 1s apart (>=4s of unchanged pane while
+     the marker is present), all show the increased count, and the
+     accepting read shows no omp working indicators in the pane tail
+     (`Working…` or `Running ...` status lines, or an elapsed `Ns` timer
+     in the `╭──` status border). Stability does not accumulate while
+     the pane looks working, so a string restated in a plan or during a
+     silent generation pause with `Working…` on screen does not match;
+     neither does one restated while the pane keeps changing. The
+     working-indicator heuristic is omp-TUI-specific and may drift with
+     omp UI changes. The result gains
+     `waitFor: {match, matched, timedOut, unstableMatch}`; on timeout
+     `unstableMatch: true` means the string was present at the deadline
+     but output never settled, and `false` means it was absent (matched
+     results also carry `unstableMatch: false`). Still verify the output
+     before treating the prompt as done, because a tool wait silent for
+     more than 4s with no working indicators can settle early. Pick a
+     string that does not appear in
+     the prompt text itself (a hash, a generated token, file contents), or
+     pane echo
+     of the prompt can satisfy the match before the agent does any work.
+     Without `waitFor`, prompt without `wait` and poll `herdr_read_output`
+     instead. `waitFor` on a non-omp session is a 400 `validation_error`.
    - `focus: true` only when a human watching the classic herdr TUI should
      be brought to this session. Focus does not create terminals in the
      separate herdr-core (`hc`) app; bridge sessions are invisible there.

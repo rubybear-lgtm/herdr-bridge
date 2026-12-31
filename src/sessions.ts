@@ -557,6 +557,23 @@ function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
+/**
+ * Omp-TUI working heuristic for the waitFor gate: while working, the pane
+ * tail carries a `Working…` (thinking) or `Running <activity>` status line,
+ * and the status border line (`╭── ...`) carries a spinner plus an elapsed
+ * timer like `3s`. At completion the tail has neither. This matches the
+ * current omp TUI only and may drift when the omp UI changes.
+ */
+function ompPaneLooksWorking(text: string): boolean {
+  const lines = text.split('\n');
+  const tail = lines.slice(-8);
+  if (tail.some((line) => line.includes('Working…') || /^\s*Running\s/.test(line))) {
+    return true;
+  }
+  const border = [...lines].reverse().find((line) => line.startsWith('╭'));
+  return border !== undefined && /\s\d+s[\s·]/.test(border);
+}
+
 export async function startSession(
   store: SessionStore,
   input: StartSessionInput,
@@ -757,7 +774,21 @@ export async function promptSession(
   // ran. Submit without --wait and poll output for a caller-supplied
   // result-only string. waitFor implies waiting; input.wait is ignored.
   // The string must not appear in the prompt text itself, or pane echo of
-  // the prompt can match immediately.
+  // the prompt can satisfy the settled match before any work happens.
+  //
+  // Matched means present in settled output: the increased occurrence
+  // count must survive five consecutive identical reads, >=4s of
+  // unchanged pane while the marker is present (1s poll interval), and
+  // the accepting read must show no omp working indicators (see
+  // ompPaneLooksWorking). Stability does not accumulate while the pane
+  // looks working, so a silent generation pause with `Working…` on
+  // screen does not count. Streaming or plan/thinking echoes that
+  // restate the string while the pane keeps changing do not count, and
+  // neither do sub-4s generation pauses. The working-indicator
+  // heuristic is omp-TUI-specific and may drift with omp UI changes. A
+  // tool wait silent for more than 4s with no working indicators can
+  // still settle early, so callers must still verify the output before
+  // treating the prompt as done.
   if (input.waitFor !== undefined) {
     let baseline = '';
     try {
@@ -769,16 +800,39 @@ export async function promptSession(
     const promptResult = await runHerdr(['agent', 'prompt', session.name, text], 60000 + 10000);
     store.touch(session);
     const deadline = Date.now() + (input.timeoutMs ?? 120000);
+    // Identical repeats required after the first sighting read: five
+    // consecutive identical reads span >=4s at the 1s poll interval.
+    const STABLE_POLLS_REQUIRED = 4;
     let matched = false;
+    let prevText = baseline;
+    let lastText = baseline;
+    let stablePolls = 0;
     while (!matched && Date.now() < deadline) {
       await sleep(Math.min(1000, Math.max(0, deadline - Date.now())));
+      let curText: string;
       try {
-        matched = countOccurrences(await readOutput(session, 200), input.waitFor) > baselineCount;
+        curText = await readOutput(session, 200);
       } catch {
         // Keep polling until the deadline; submission already succeeded.
+        // An error read proves nothing: prevText and stablePolls stay
+        // untouched, so stability never advances on a failed read.
+        continue;
       }
+      lastText = curText;
+      const matchedNow = countOccurrences(curText, input.waitFor) > baselineCount;
+      const looksWorking = ompPaneLooksWorking(curText);
+      if (!looksWorking && matchedNow && curText === prevText) {
+        stablePolls++;
+      } else {
+        // Visible work resets stability: no accumulating while working.
+        stablePolls = 0;
+      }
+      prevText = curText;
+      matched = matchedNow && stablePolls >= STABLE_POLLS_REQUIRED && !looksWorking;
     }
-    const waitForInfo = { match: input.waitFor, matched, timedOut: !matched };
+    const unstableMatch =
+      !matched && countOccurrences(lastText, input.waitFor) > baselineCount;
+    const waitForInfo = { match: input.waitFor, matched, timedOut: !matched, unstableMatch };
     const record = asRecord(promptResult);
     return record ? { ...record, waitFor: waitForInfo } : { result: promptResult, waitFor: waitForInfo };
   }

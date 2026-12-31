@@ -16,7 +16,7 @@ Every endpoint except `GET /healthz` requires
 | POST | `/v1/sessions` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, waitFor?, timeoutMs?, ttlMs?, agentArgs?, focus?, model?, intent?}` | session (201; 200 on idempotent replay), plus `prompt` when a task was sent. `focus: true` brings the workspace front in attached classic herdr TUI clients. `ttlMs` (finite, > 0) sets `expiresAt`; expired sessions are reaped. When the agent start is blocked (`agent_not_ready`), returns 202 with the session, `created: true`, `blocked: true`, and `error`, and sends no prompt. Claude creates for untrusted folders add `warnings: ["claude_folder_not_trusted"]`. Model selection resolves on the bridge box (see below); start results may carry model `warnings` on every path, including blocked 202s. If the sanitized agent name is already taken (tracked session or live herdr agent), the bridge suffixes it (`-2`, `-3`, ..., truncated to 32 chars) and adds `agent_name_suffixed:<base>-><chosen>` to `warnings` |
 | GET | `/v1/sessions` | — | `{sessions: [...]}` with best-effort `liveState` |
 | GET | `/v1/sessions/:id` | — | session + `live` agent info |
-| POST | `/v1/sessions/:id/prompt` | `{text, mode?, wait?, waitFor?, timeoutMs?, queue?}` | `{result}`. 409 `agent_busy` when the agent's live state is `working`, unless `queue: true`. OMP `waitFor` adds `result.waitFor: {match, matched, timedOut}`; an omp `agent_prompt_stalled` converts to a 200 `{stalled: true, submitted: true, code, note}` result (see below) |
+| POST | `/v1/sessions/:id/prompt` | `{text, mode?, wait?, waitFor?, timeoutMs?, queue?}` | `{result}`. 409 `agent_busy` when the agent's live state is `working`, unless `queue: true`. OMP `waitFor` adds `result.waitFor: {match, matched, timedOut, unstableMatch}`; an omp `agent_prompt_stalled` converts to a 200 `{stalled: true, submitted: true, code, note}` result (see below) |
 | GET | `/v1/sessions/:id/output?lines=120` | — | `{text}` |
 | POST | `/v1/sessions/:id/wait` | `{timeoutMs?, states?}` | `{result}` |
 | POST | `/v1/sessions/:id/keys` | `{keys: [string]}` | `{result}` |
@@ -55,12 +55,29 @@ manifest (`herdr agent explain` shows `default_known_agent_idle_fallback`),
 so herdr `--wait` can stall on a prompt that was submitted and ran. With
 `waitFor: "<string>"` on an omp session, the bridge submits without
 `--wait`, then polls output every 1s until the string occurs more often
-than before submit or `timeoutMs` (default 120000) elapses. The prompt
-result gains `waitFor: {match, matched, timedOut}`; on timeout it still
-returns 200 with `matched: false`, because submission succeeded. Choose a
-string that does not appear in the prompt text itself (a hash, generated
-token, or file contents); pane echo of the prompt can otherwise match
-immediately. `waitFor` implies waiting regardless of `wait`. `waitFor` on
+than before submit in settled output or `timeoutMs` (default 120000)
+elapses. Settled means five consecutive identical reads, 1s apart
+(>=4s of unchanged pane while the marker is present), all show the
+increased count, and the accepting read shows no omp working
+indicators in the pane tail (`Working…` or `Running ...` status
+lines, or an elapsed `Ns` timer in the `╭──` status border).
+Stability does not accumulate while the pane looks working, so a
+string restated in a plan or during a silent generation pause with
+`Working…` on screen does not match; neither does one restated while
+the pane keeps changing. The working-indicator heuristic is
+omp-TUI-specific and may drift with omp UI changes. The
+prompt result gains `waitFor: {match, matched, timedOut, unstableMatch}`;
+on timeout it still returns 200 with `matched: false`, because
+submission succeeded, with `unstableMatch: true` when the string was
+present at the deadline but output never settled and `unstableMatch:
+false` when it was absent (matched results also carry
+`unstableMatch: false`). Still verify the output before treating the
+prompt as done, because a tool wait silent for more than 4s with no
+working indicators can settle early.
+Choose a string that does not appear in the prompt text itself (a hash,
+generated token, or file contents); pane echo of the prompt can
+otherwise satisfy the match before the agent does any work. `waitFor`
+implies waiting regardless of `wait`. `waitFor` on
 a non-omp session, or an empty `waitFor`, is 400 `validation_error` (on
 create, before any workspace is created). Separately, an omp `--wait`
 prompt that herdr reports as `agent_prompt_stalled` returns 200 with
@@ -81,7 +98,7 @@ Stateless JSON-RPC 2.0. Methods: `initialize`, `ping`, `tools/list`,
 | `herdr_list_models` | `{kind?, q?}` (omp catalog with policy-banned models excluded and counted in `excludedByPolicy`; other kinds return empty + `note`) |
 | `herdr_list_sessions` | — |
 | `herdr_get_session` | `{id}` |
-| `herdr_prompt` | `{id, text, mode?, wait?, waitFor?, timeoutMs?, queue?}` (`agent_busy` rejection when the agent is working, unless `queue: true`; omp-only `waitFor` result gains `waitFor: {match, matched, timedOut}`; omp `agent_prompt_stalled` returns `{stalled: true, submitted: true, code, note}`) |
+| `herdr_prompt` | `{id, text, mode?, wait?, waitFor?, timeoutMs?, queue?}` (`agent_busy` rejection when the agent is working, unless `queue: true`; omp-only `waitFor` result gains `waitFor: {match, matched, timedOut, unstableMatch}`; omp `agent_prompt_stalled` returns `{stalled: true, submitted: true, code, note}`) |
 | `herdr_read_output` | `{id, lines?}` |
 | `herdr_wait` | `{id, timeoutMs?, states?}` |
 | `herdr_send_keys` | `{id, keys}` |

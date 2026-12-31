@@ -20,24 +20,33 @@ function argValue(flag) {
   const i = argv.indexOf(flag);
   return i >= 0 ? argv[i + 1] : undefined;
 }
-function logHasPrompt(name) {
+function logArgvList() {
   const log = process.env.FAKE_HERDR_LOG;
-  if (!log || !existsSync(log)) return false;
+  if (!log || !existsSync(log)) return [];
   try {
     return readFileSync(log, 'utf8')
       .split('\n')
       .filter(Boolean)
-      .some((line) => {
+      .map((line) => {
         try {
           const a = JSON.parse(line).argv;
-          return Array.isArray(a) && a[0] === 'agent' && a[1] === 'prompt' && a[2] === name;
+          return Array.isArray(a) ? a : [];
         } catch {
-          return false;
+          return [];
         }
       });
   } catch {
-    return false;
+    return [];
   }
+}
+function logHasPrompt(name) {
+  return logArgvList().some((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === name);
+}
+/** Prior `agent read` lines for this name. This invocation's own line was
+ * already appended above, so subtract it. */
+function priorReadCount(name) {
+  const n = logArgvList().filter((a) => a[0] === 'agent' && a[1] === 'read' && a[2] === name).length;
+  return Math.max(0, n - 1);
 }
 
 const [cmd, sub] = argv;
@@ -78,6 +87,10 @@ if (cmd === '--version') {
   let text = `fake output for ${argv[2]}\n`;
   const marker = process.env.FAKE_READ_MARKER;
   if (marker && logHasPrompt(argv[2])) text += `${marker}\n`;
+  // Unstable panes never repeat verbatim: every read carries a fresh tick.
+  if (String(argv[2] ?? '').includes('unstable-')) text += ` tick${priorReadCount(argv[2])}`;
+  // Echo panes are stable but always show the omp working indicator.
+  if (String(argv[2] ?? '').includes('echo-')) text += '\n  Working…\n';
   out({ result: { text } });
 } else if (cmd === 'agent' && sub === 'get') {
   const state = String(argv[2] ?? '').includes('busy-') ? 'working' : 'idle';

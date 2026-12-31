@@ -965,6 +965,7 @@ test('omp prompt waitFor matches on output after submit without herdr --wait', a
     assert.equal(body.result.waitFor.match, 'DONE_MARKER_7');
     assert.equal(body.result.waitFor.matched, true);
     assert.equal(body.result.waitFor.timedOut, false);
+    assert.equal(body.result.waitFor.unstableMatch, false);
     const prompts = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === name);
     assert.equal(prompts.length, 1);
     assert.ok(!prompts[0].includes('--wait'), 'waitFor submit omits herdr --wait');
@@ -989,6 +990,7 @@ test('omp prompt waitFor timeout returns matched:false without throwing', async 
     assert.equal(body.result.waitFor.match, 'NEVER_APPEARS_XYZ');
     assert.equal(body.result.waitFor.matched, false);
     assert.equal(body.result.waitFor.timedOut, true);
+    assert.equal(body.result.waitFor.unstableMatch, false);
     const prompts = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === name);
     assert.equal(prompts.length, 1);
     assert.ok(!prompts[0].includes('--wait'), 'waitFor submit omits herdr --wait');
@@ -1012,6 +1014,7 @@ test('omp create with task and waitFor reports match in body.prompt', async () =
     assert.equal(created.body.prompt.waitFor.match, 'DONE_MARKER_7');
     assert.equal(created.body.prompt.waitFor.matched, true);
     assert.equal(created.body.prompt.waitFor.timedOut, false);
+    assert.equal(created.body.prompt.waitFor.unstableMatch, false);
     const prompts = fakeLog().filter(
       (a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === created.body.name,
     );
@@ -1019,6 +1022,58 @@ test('omp create with task and waitFor reports match in body.prompt', async () =
     assert.ok(!prompts[0].includes('--wait'), 'create-time waitFor submit omits herdr --wait');
   } finally {
     await deleteSession(created.body.id);
+  }
+});
+
+test('omp prompt waitFor on a still-changing pane times out with unstableMatch:true', async () => {
+  const created = await createSession({ kind: 'omp', cwd: tmp, label: 'unstable-probe' });
+  assert.equal(created.status, 201);
+  const id = created.body.id;
+  const name = created.body.name;
+  assert.ok(name.includes('unstable-'), `session name carries the unstable- marker: ${name}`);
+  try {
+    const res = await fetch(`${base}/v1/sessions/${id}/prompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: 'produce the marker while streaming', waitFor: 'DONE_MARKER_7', timeoutMs: 4000 }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.result.waitFor.match, 'DONE_MARKER_7');
+    assert.equal(body.result.waitFor.matched, false);
+    assert.equal(body.result.waitFor.timedOut, true);
+    assert.equal(body.result.waitFor.unstableMatch, true);
+    const prompts = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === name);
+    assert.equal(prompts.length, 1);
+    assert.ok(!prompts[0].includes('--wait'), 'waitFor submit omits herdr --wait');
+  } finally {
+    await deleteSession(id);
+  }
+});
+
+test('omp prompt waitFor on a stable pane showing Working… times out with unstableMatch:true', async () => {
+  const created = await createSession({ kind: 'omp', cwd: tmp, label: 'echo-probe' });
+  assert.equal(created.status, 201);
+  const id = created.body.id;
+  const name = created.body.name;
+  assert.ok(name.includes('echo-'), `session name carries the echo- marker: ${name}`);
+  try {
+    const res = await fetch(`${base}/v1/sessions/${id}/prompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: 'restate the marker, then keep working', waitFor: 'DONE_MARKER_7', timeoutMs: 6000 }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.result.waitFor.match, 'DONE_MARKER_7');
+    assert.equal(body.result.waitFor.matched, false);
+    assert.equal(body.result.waitFor.timedOut, true);
+    assert.equal(body.result.waitFor.unstableMatch, true);
+    const prompts = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === name);
+    assert.equal(prompts.length, 1);
+    assert.ok(!prompts[0].includes('--wait'), 'waitFor submit omits herdr --wait');
+  } finally {
+    await deleteSession(id);
   }
 });
 
