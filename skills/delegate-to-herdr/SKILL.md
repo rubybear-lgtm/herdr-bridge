@@ -100,5 +100,9 @@ agent's own context unless you pass that context in the task text.
   `HERDR_BRIDGE_TRUST_TAILSCALE_USER` with their Tailscale login, a client
   reaching the bridge through Tailscale Serve needs no bearer token. It is
   owner-enabled, off by default, and audited as `tailscale:<login>`.
+  Combined use: prefer connector tools in user-started turns when present,
+  and fall back to calling the bridge from your own computer with a vault
+  bearer token in routines, wakes, and turns where the connector is absent.
+  Same workflow either way.
 
 Full endpoint and tool reference: [references/api.md](references/api.md).

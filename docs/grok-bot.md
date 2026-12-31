@@ -92,6 +92,23 @@ is unchanged: the `grok-bot` per-client token, its file location, and its
 revocation flow above still apply to clients that use them. Never publish
 this endpoint through Funnel; Funnel injects no identity headers.
 
+## Combined path (recommended for Grok Bot)
+
+Use both paths against the same bridge, chosen by turn type. No bridge
+change is needed. Both auth modes coexist, and a valid bearer always wins
+over the identity header.
+
+- User-started turn with the connector present: use the secretless MCP
+  connector tools directly. This is the MCP UI path.
+- Routine, webhook wake, or any turn where the connector is absent: fall
+  back to calling the bridge from the bot's own computer over HTTPS with
+  the vault token (`Authorization: Bearer` injected by the vault, never
+  typed into a connector). This path works in every turn type.
+- Same delegation workflow either way: `herdr_start_session` with
+  `mode: "poteto"`, an idempotency key per task, output verification, and
+  always closing sessions you start. The audit log shows which path a
+  call used, by label (`tailscale:<login>` vs `grok-bot`).
+
 ## First manual test
 
 Give the bot a task like this in chat:
