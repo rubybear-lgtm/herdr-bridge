@@ -18,6 +18,7 @@ import {
   waitSession,
 } from './sessions.ts';
 import type { StartSessionInput } from './sessions.ts';
+import { RESOURCE_MIME, SESSIONS_HTML, SESSIONS_URI, SESSION_HTML, SESSION_URI } from './ui.ts';
 
 export const SERVER_INFO = { name: 'herdr-bridge', version: '0.1.0' };
 export const PROTOCOL_VERSION = '2025-03-26';
@@ -64,6 +65,7 @@ export const TOOLS = [
       },
       ['kind', 'cwd'],
     ),
+    _meta: { ui: { resourceUri: SESSION_URI } },
   },
   {
     name: 'herdr_list_models',
@@ -75,11 +77,13 @@ export const TOOLS = [
     name: 'herdr_list_sessions',
     description: 'List sessions this bridge created, with best-effort live state.',
     inputSchema: schema({}, []),
+    _meta: { ui: { resourceUri: SESSIONS_URI } },
   },
   {
     name: 'herdr_get_session',
     description: 'Get one session by id, with best-effort live agent info.',
     inputSchema: schema({ id: str }, ['id']),
+    _meta: { ui: { resourceUri: SESSION_URI } },
   },
   {
     name: 'herdr_prompt',
@@ -89,11 +93,13 @@ export const TOOLS = [
       { id: str, text: str, mode: { type: 'string', enum: ['poteto', 'plain'] }, wait: bool, timeoutMs: num, queue: bool, waitFor: str },
       ['id', 'text'],
     ),
+    _meta: { ui: { resourceUri: SESSION_URI } },
   },
   {
     name: 'herdr_read_output',
     description: 'Read recent terminal output for a session.',
     inputSchema: schema({ id: str, lines: num }, ['id']),
+    _meta: { ui: { resourceUri: SESSION_URI } },
   },
   {
     name: 'herdr_wait',
@@ -114,6 +120,7 @@ export const TOOLS = [
     name: 'herdr_close_session',
     description: 'Close the herdr workspace for a session this bridge created and drop its record.',
     inputSchema: schema({ id: str }, ['id']),
+    _meta: { ui: { resourceUri: SESSIONS_URI } },
   },
 ];
 
@@ -165,12 +172,12 @@ async function callTool(store: SessionStore, name: string, args: Record<string, 
         queue: args.queue === true,
         waitFor: typeof args.waitFor === 'string' ? args.waitFor : undefined,
       });
-      return { result };
+      return { id: session.id, result };
     }
     case 'herdr_read_output': {
       const session = requireSession(store, String(args.id ?? ''));
       const lines = typeof args.lines === 'number' ? args.lines : 120;
-      return { text: await readOutput(session, lines) };
+      return { id: session.id, text: await readOutput(session, lines) };
     }
     case 'herdr_wait': {
       const session = requireSession(store, String(args.id ?? ''));
@@ -224,12 +231,43 @@ export async function handleMcpMessage(store: SessionStore, msg: unknown): Promi
           id: rpcId,
           result: {
             protocolVersion: PROTOCOL_VERSION,
-            capabilities: { tools: {} },
+            capabilities: { tools: {}, resources: { listChanged: false } },
             serverInfo: SERVER_INFO,
           },
         };
       case 'ping':
         return { jsonrpc: '2.0', id: rpcId, result: {} };
+      case 'resources/list':
+        return {
+          jsonrpc: '2.0',
+          id: rpcId,
+          result: {
+            resources: [
+              {
+                uri: SESSIONS_URI,
+                name: 'Herdr Bridge Sessions',
+                description: 'Sessions dashboard card: list sessions, focus one, or close one.',
+                mimeType: RESOURCE_MIME,
+              },
+              {
+                uri: SESSION_URI,
+                name: 'Herdr Bridge Session',
+                description: 'Session card: fields, recent output, and a prompt box for one session.',
+                mimeType: RESOURCE_MIME,
+              },
+            ],
+          },
+        };
+      case 'resources/read': {
+        const uri = String(params?.uri ?? '');
+        const text = uri === SESSIONS_URI ? SESSIONS_HTML : uri === SESSION_URI ? SESSION_HTML : null;
+        if (text === null) {
+          return { jsonrpc: '2.0', id: rpcId, error: { code: -32002, message: `resource not found: ${uri}` } };
+        }
+        return { jsonrpc: '2.0', id: rpcId, result: { contents: [{ uri, mimeType: RESOURCE_MIME, text }] } };
+      }
+      case 'resources/templates/list':
+        return { jsonrpc: '2.0', id: rpcId, result: { resourceTemplates: [] } };
       case 'tools/list':
         return { jsonrpc: '2.0', id: rpcId, result: { tools: TOOLS } };
       case 'tools/call': {
@@ -237,10 +275,15 @@ export async function handleMcpMessage(store: SessionStore, msg: unknown): Promi
         const args = (params?.arguments ?? {}) as Record<string, unknown>;
         try {
           const result = await callTool(store, name, args);
+          const structuredContent =
+            result && typeof result === 'object' && !Array.isArray(result) ? result : undefined;
           return {
             jsonrpc: '2.0',
             id: rpcId,
-            result: { content: [{ type: 'text', text: JSON.stringify(result) }] },
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(result) }],
+              ...(structuredContent !== undefined ? { structuredContent } : {}),
+            },
           };
         } catch (err) {
           const { code, message } = errorInfo(err);

@@ -108,6 +108,8 @@ OMP `waitFor` prompts: herdr has no OMP detection manifest (`herdr agent explain
 | `herdr_focus_session` | bring the session front in attached classic herdr TUI clients |
 | `herdr_close_session` | close workspace, drop record |
 
+MCP Apps UI cards. Two `ui://` HTML resources render in hosts that support MCP Apps: `ui://herdr-bridge/sessions.html` (sessions dashboard, linked from `herdr_list_sessions` and `herdr_close_session`) and `ui://herdr-bridge/session.html` (one session with its fields, recent output, and a prompt box, linked from `herdr_start_session`, `herdr_get_session`, `herdr_prompt`, and `herdr_read_output`). Object tool results also carry the same value as `structuredContent`. Hosts without MCP Apps support ignore the `_meta.ui` linkage and the resources, and keep working from the text results alone. Cards need a user-started host turn (the Grok connector used here only works on user turns), and they never carry a token: the card talks to its host over `postMessage`, and the host forwards tool calls to this server with its own auth.
+
 ## Model selection
 
 Remote clients never hardcode provider/model IDs. Resolution happens on the bridge box at session start, so the owner's alias file is the durable contract; exact pins stored in a client prompt go stale as catalogs churn.

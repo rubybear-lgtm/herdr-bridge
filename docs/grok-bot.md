@@ -85,8 +85,10 @@ https://studio.tailfc5c87.ts.net:8445/mcp
 ```
 
 No Authorization header and no token go into the connector. Limits of this
-path: the connector works on user-started turns only, and MCP UI cards may
-vary by client. Standard bearer clients keep working with their own labels
+path: the connector works on user-started turns only. MCP UI cards (the
+sessions dashboard and the per-session card linked from the session tools)
+render where the host supports MCP Apps; elsewhere the same tools return
+plain text results. Standard bearer clients keep working with their own labels
 (a valid bearer always wins over the identity header). The main vault path
 is unchanged: the `grok-bot` per-client token, its file location, and its
 revocation flow above still apply to clients that use them. Never publish

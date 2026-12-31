@@ -288,6 +288,85 @@ test('MCP initialize, tools/list, tools/call', async () => {
   assert.equal(get405.status, 405);
 });
 
+test('MCP Apps UI: meta linkage, resources, structuredContent', async () => {
+  async function rpc(payload) {
+    const res = await fetch(`${base}/mcp`, { method: 'POST', headers: auth, body: JSON.stringify(payload) });
+    return { status: res.status, body: res.status === 202 ? null : await res.json() };
+  }
+
+  const list = await rpc({ jsonrpc: '2.0', id: 70, method: 'tools/list', params: {} });
+  const byName = Object.fromEntries(list.body.result.tools.map((t) => [t.name, t]));
+  assert.equal(byName.herdr_list_sessions._meta.ui.resourceUri, 'ui://herdr-bridge/sessions.html');
+  assert.equal(byName.herdr_close_session._meta.ui.resourceUri, 'ui://herdr-bridge/sessions.html');
+  for (const name of ['herdr_start_session', 'herdr_get_session', 'herdr_prompt', 'herdr_read_output']) {
+    assert.equal(byName[name]._meta.ui.resourceUri, 'ui://herdr-bridge/session.html', `${name} links to session card`);
+  }
+  assert.equal(byName.herdr_status._meta?.ui, undefined);
+
+  const init = await rpc({ jsonrpc: '2.0', id: 71, method: 'initialize', params: {} });
+  assert.deepEqual(init.body.result.capabilities.resources, { listChanged: false });
+
+  const resList = await rpc({ jsonrpc: '2.0', id: 72, method: 'resources/list', params: {} });
+  assert.equal(resList.body.result.resources.length, 2);
+  for (const r of resList.body.result.resources) {
+    assert.equal(r.mimeType, 'text/html;profile=mcp-app');
+    assert.ok(r.uri.startsWith('ui://'), `resource uri is ui:// (${r.uri})`);
+  }
+
+  const readSessions = await rpc({
+    jsonrpc: '2.0',
+    id: 73,
+    method: 'resources/read',
+    params: { uri: 'ui://herdr-bridge/sessions.html' },
+  });
+  assert.equal(readSessions.body.result.contents[0].mimeType, 'text/html;profile=mcp-app');
+  assert.ok(readSessions.body.result.contents[0].text.includes('ui/initialize'));
+  assert.ok(readSessions.body.result.contents[0].text.includes('herdr_list_sessions'));
+
+  const readSession = await rpc({
+    jsonrpc: '2.0',
+    id: 74,
+    method: 'resources/read',
+    params: { uri: 'ui://herdr-bridge/session.html' },
+  });
+  assert.ok(readSession.body.result.contents[0].text.includes('herdr_prompt'));
+
+  const missing = await rpc({
+    jsonrpc: '2.0',
+    id: 75,
+    method: 'resources/read',
+    params: { uri: 'ui://herdr-bridge/nope.html' },
+  });
+  assert.equal(missing.body.error.code, -32002);
+
+  const templates = await rpc({ jsonrpc: '2.0', id: 76, method: 'resources/templates/list', params: {} });
+  assert.deepEqual(templates.body.result.resourceTemplates, []);
+
+  const listed = await rpc({
+    jsonrpc: '2.0',
+    id: 77,
+    method: 'tools/call',
+    params: { name: 'herdr_list_sessions', arguments: {} },
+  });
+  assert.ok(Array.isArray(listed.body.result.structuredContent.sessions));
+
+  const created = await createSession({ kind: 'omp', cwd: tmp, label: 'ui-card' });
+  assert.equal(created.status, 201);
+  const id = created.body.id;
+  try {
+    const read = await rpc({
+      jsonrpc: '2.0',
+      id: 78,
+      method: 'tools/call',
+      params: { name: 'herdr_read_output', arguments: { id } },
+    });
+    assert.equal(read.body.result.structuredContent.id, id);
+    assert.equal(typeof read.body.result.structuredContent.text, 'string');
+  } finally {
+    await deleteSession(id);
+  }
+});
+
 test('create with focus=true uses --focus and brings workspace front', async () => {
   const res = await fetch(`${base}/v1/sessions`, {
     method: 'POST',
