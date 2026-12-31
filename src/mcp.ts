@@ -20,7 +20,7 @@ import {
 import type { StartSessionInput } from './sessions.ts';
 import { RESOURCE_MIME, SESSIONS_HTML, SESSIONS_URI, SESSION_HTML, SESSION_URI } from './ui.ts';
 
-export const SERVER_INFO = { name: 'herdr-bridge', version: '0.1.0' };
+export const SERVER_INFO = { name: 'herdr-bridge', version: '0.2.0' };
 export const PROTOCOL_VERSION = '2025-03-26';
 
 const str = { type: 'string' };

@@ -74,7 +74,7 @@ window.addEventListener('message', function (ev) {
 function handshake() {
   rpc('ui/initialize', {
     protocolVersion: '2026-01-26',
-    appInfo: { name: 'herdr-bridge', version: '0.1.0' },
+    appInfo: { name: 'herdr-bridge', version: '0.2.0' },
     appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
   }).then(function () {
     window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized' }, '*');

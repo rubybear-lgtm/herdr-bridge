@@ -1,6 +1,6 @@
 {
   "name": "herdr-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Delegate coding tasks to a local herdr-managed Claude Code / OMP session over HTTP + MCP.",
   "author": { "name": "ruby" },
   "license": "MIT"

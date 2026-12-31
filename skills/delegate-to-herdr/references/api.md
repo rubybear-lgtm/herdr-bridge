@@ -88,7 +88,16 @@ Non-omp stalls keep the herdr error (502 `agent_prompt_stalled`).
 ## MCP (Streamable HTTP, POST /mcp)
 
 Stateless JSON-RPC 2.0. Methods: `initialize`, `ping`, `tools/list`,
-`tools/call`; notifications get 202. GET /mcp is 405.
+`tools/call`, `resources/list`, `resources/read`,
+`resources/templates/list`; notifications get 202. GET /mcp is 405.
+
+MCP Apps UI cards: `herdr_list_sessions` and `herdr_close_session` link to
+`ui://herdr-bridge/sessions.html` (dashboard); `herdr_start_session`,
+`herdr_get_session`, `herdr_prompt`, and `herdr_read_output` link to
+`ui://herdr-bridge/session.html` (session detail with prompt box) via
+`_meta.ui.resourceUri` in `tools/list`. Object results also carry
+`structuredContent`. Hosts without MCP Apps support ignore the linkage
+and use the text results.
 
 | Tool | Arguments |
 | --- | --- |
