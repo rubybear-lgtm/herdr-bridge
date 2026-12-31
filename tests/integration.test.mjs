@@ -111,6 +111,7 @@ test('create omp session with poteto preamble reaches fake herdr prompt', async 
       mode: 'poteto',
       label: 'Fix Flaky Test!',
       idempotencyKey: 'key-1',
+      timeoutMs: 600000,
     }),
   });
   assert.equal(res.status, 201);
@@ -124,6 +125,10 @@ test('create omp session with poteto preamble reaches fake herdr prompt', async 
   const creates = fakeLog().filter((a) => a[0] === 'workspace' && a[1] === 'create');
   assert.equal(creates.length, 1);
   assert.ok(creates[0].includes('--no-focus'));
+
+  const starts = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'start');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0][starts[0].indexOf('--timeout') + 1], '300000', 'agent start timeout clamped to herdr cap');
 
   const prompts = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'prompt');
   assert.equal(prompts.length, 1);

@@ -288,6 +288,10 @@ export async function startSession(
   // Persist after workspace create so a crash later still leaves a record.
   store.add(session);
 
+  // herdr caps agent-start readiness at 300000ms and rejects larger values
+  // with invalid_agent_timeout. Clamp here; prompt/wait keep the caller's
+  // timeout, which has no such cap in herdr.
+  const startTimeoutMs = Math.min(Math.max(input.timeoutMs ?? 60000, 1000), 300000);
   const startArgs = [
     'agent',
     'start',
@@ -297,10 +301,10 @@ export async function startSession(
     '--pane',
     paneId,
     '--timeout',
-    String(input.timeoutMs ?? 60000),
+    String(startTimeoutMs),
   ];
   if (input.agentArgs && input.agentArgs.length) startArgs.push('--', ...input.agentArgs);
-  await runHerdr(startArgs, (input.timeoutMs ?? 60000) + 10000);
+  await runHerdr(startArgs, startTimeoutMs + 10000);
   store.touch(session);
 
   let promptResult: unknown;
