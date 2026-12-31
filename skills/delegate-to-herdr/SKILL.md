@@ -30,6 +30,9 @@ agent's own context unless you pass that context in the task text.
      workspace for the same job.
    - `wait: true` + `timeoutMs` if you want the first prompt to complete
      before returning; otherwise poll.
+   - `focus: true` only when a human watching the classic herdr TUI should
+     be brought to this session. Focus does not create terminals in the
+     separate herdr-core (`hc`) app; bridge sessions are invisible there.
 3. Poll progress with `herdr_wait` (until idle/blocked states) and
    `herdr_read_output` to read what the local agent produced.
 4. Send follow-ups with `herdr_prompt`; use `herdr_send_keys` only for raw
@@ -42,6 +45,12 @@ agent's own context unless you pass that context in the task text.
 
 - Never prompt an agent that `herdr_wait`/output shows as blocked or waiting
   on a human question. Read the output, answer the question, then prompt.
+- A start that returns `agent_not_ready` means the agent is blocked during
+  startup (for Claude: the folder-trust dialog, or a first-run renderer
+  prompt). Read the output first. Dismiss a startup prompt with
+  `herdr_send_keys` only after reading what it asks, or have the owner
+  trust the folder once. The session record persists, so prompt or close
+  it after resolving the prompt.
 - Verify the session `id` before prompting or closing. Only close sessions
   this bridge created (tracked records); the bridge refuses unknown ids.
 - Keep tasks self-contained: cwd, goal, constraints, and how to verify.
