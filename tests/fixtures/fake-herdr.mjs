@@ -39,6 +39,8 @@ if (cmd === '--version') {
       root_pane: { pane_id: `pane-${id}` },
     },
   });
+} else if (cmd === 'workspace' && sub === 'focus') {
+  out({ result: { ok: true, focused: argv[2] } });
 } else if (cmd === 'workspace' && sub === 'close') {
   out({ result: { ok: true, closed: argv[2] } });
 } else if (cmd === 'agent' && sub === 'start') {
@@ -55,6 +57,8 @@ if (cmd === '--version') {
   out({ result: { state: 'idle', agent: argv[2] } });
 } else if (cmd === 'agent' && sub === 'send-keys') {
   out({ result: { ok: true, keys: argv.slice(3) } });
+} else if (cmd === 'agent' && sub === 'focus') {
+  out({ result: { ok: true, focused: argv[2] } });
 } else if (cmd === 'agent' && sub === 'list') {
   out({ result: { agents: [] } });
 } else {

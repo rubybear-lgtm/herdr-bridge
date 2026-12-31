@@ -12,13 +12,14 @@ Every endpoint except `GET /healthz` requires
 | GET | `/healthz` | — (no auth) | `{ok, herdr}` |
 | GET | `/v1/status` | — | `{server, status, version}` (raw herdr text) |
 | GET | `/v1/kinds` | — | `{kinds: [{kind, herdrKind, label}]}` |
-| POST | `/v1/sessions` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, agentArgs?}` | session (201; 200 on idempotent replay), plus `prompt` when a task was sent |
+| POST | `/v1/sessions` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, agentArgs?, focus?}` | session (201; 200 on idempotent replay), plus `prompt` when a task was sent. `focus: true` brings the workspace front in attached classic herdr TUI clients |
 | GET | `/v1/sessions` | — | `{sessions: [...]}` with best-effort `liveState` |
 | GET | `/v1/sessions/:id` | — | session + `live` agent info |
 | POST | `/v1/sessions/:id/prompt` | `{text, mode?, wait?, timeoutMs?}` | `{result}` |
 | GET | `/v1/sessions/:id/output?lines=120` | — | `{text}` |
 | POST | `/v1/sessions/:id/wait` | `{timeoutMs?, states?}` | `{result}` |
 | POST | `/v1/sessions/:id/keys` | `{keys: [string]}` | `{result}` |
+| POST | `/v1/sessions/:id/focus` | — | `{result}` with `focused: true`; brings workspace and agent pane front in classic TUI clients |
 | DELETE | `/v1/sessions/:id` | — | 204, closes the herdr workspace |
 
 `kind` is `claude` or `omp`. `cwd` must be absolute, exist, and sit under
@@ -36,13 +37,14 @@ Stateless JSON-RPC 2.0. Methods: `initialize`, `ping`, `tools/list`,
 | --- | --- |
 | `herdr_status` | — |
 | `herdr_list_kinds` | — |
-| `herdr_start_session` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, agentArgs?}` |
+| `herdr_start_session` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, agentArgs?, focus?}` |
 | `herdr_list_sessions` | — |
 | `herdr_get_session` | `{id}` |
 | `herdr_prompt` | `{id, text, mode?, wait?, timeoutMs?}` |
 | `herdr_read_output` | `{id, lines?}` |
 | `herdr_wait` | `{id, timeoutMs?, states?}` |
 | `herdr_send_keys` | `{id, keys}` |
+| `herdr_focus_session` | `{id}` |
 | `herdr_close_session` | `{id}` |
 
 `tools/call` returns `content: [{type: "text", text: <JSON>}]`, with

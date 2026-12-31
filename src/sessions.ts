@@ -47,6 +47,7 @@ export interface StartSessionInput {
   wait?: boolean;
   timeoutMs?: number;
   agentArgs?: string[];
+  focus?: boolean;
 }
 
 export class HttpError extends Error {
@@ -258,7 +259,10 @@ export async function startSession(
   // without creating a second herdr workspace.
   if (input.idempotencyKey) {
     const existing = store.getByIdempotencyKey(input.idempotencyKey);
-    if (existing) return { session: existing, created: false };
+    if (existing) {
+      if (input.focus) await focusSession(existing).catch(() => {});
+      return { session: existing, created: false };
+    }
   }
 
   await ensureHerdrServer();
@@ -266,7 +270,7 @@ export async function startSession(
   const name = sanitizeAgentName(input.label, input.kind);
   const label = input.label || name;
   const created = await runHerdr(
-    ['workspace', 'create', '--cwd', cwd, '--label', label, '--no-focus'],
+    ['workspace', 'create', '--cwd', cwd, '--label', label, input.focus ? '--focus' : '--no-focus'],
     30000,
   );
   const { workspaceId, paneId, tabId } = parseWorkspaceCreate(created);
@@ -306,6 +310,7 @@ export async function startSession(
   if (input.agentArgs && input.agentArgs.length) startArgs.push('--', ...input.agentArgs);
   await runHerdr(startArgs, startTimeoutMs + 10000);
   store.touch(session);
+  if (input.focus) await focusSession(session).catch(() => {});
 
   let promptResult: unknown;
   if (input.task) {
@@ -382,6 +387,16 @@ export async function sendKeys(session: Session, keys: string[]): Promise<unknow
     throw new HttpError(400, 'validation_error', 'keys must be a non-empty array of strings');
   }
   return runHerdr(['agent', 'send-keys', session.name, ...keys], 30000);
+}
+
+/** Bring the session workspace and agent pane to the front in attached
+ * classic herdr TUI clients. Presentation only; the session runs either way. */
+export async function focusSession(
+  session: Session,
+): Promise<{ focused: true; id: string; workspaceId: string; paneId: string; name: string }> {
+  await runHerdr(['workspace', 'focus', session.workspaceId], 30000);
+  await runHerdr(['agent', 'focus', session.name], 30000);
+  return { focused: true, id: session.id, workspaceId: session.workspaceId, paneId: session.paneId, name: session.name };
 }
 
 export async function closeSession(store: SessionStore, session: Session): Promise<void> {

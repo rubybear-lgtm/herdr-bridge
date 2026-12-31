@@ -11,6 +11,7 @@ import {
   KINDS,
   SessionStore,
   closeSession,
+  focusSession,
   herdrStatus,
   liveInfo,
   promptSession,
@@ -239,6 +240,12 @@ const server = http.createServer(async (req, res) => {
             timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
             states: Array.isArray(body.states) ? (body.states as string[]) : undefined,
           });
+          sendJson(res, 200, { result });
+          return;
+        }
+        if (method === 'POST' && action === 'focus' && segments.length === 4) {
+          const session = requireSession(store, id);
+          const result = await focusSession(session);
           sendJson(res, 200, { result });
           return;
         }

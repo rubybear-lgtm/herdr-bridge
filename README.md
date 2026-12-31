@@ -81,6 +81,7 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 | GET | `/v1/sessions/:id/output?lines=N` | recent terminal output as `{text}` |
 | POST | `/v1/sessions/:id/wait` | wait for agent states |
 | POST | `/v1/sessions/:id/keys` | send raw keys |
+| POST | `/v1/sessions/:id/focus` | bring workspace and agent pane front in attached classic herdr TUI clients |
 | DELETE | `/v1/sessions/:id` | close the herdr workspace, drop the record (204) |
 
 ## MCP tools
@@ -91,13 +92,14 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 | --- | --- |
 | `herdr_status` | herdr reachability + raw status text |
 | `herdr_list_kinds` | kinds registry |
-| `herdr_start_session` | create workspace + agent, optional task (`mode: "poteto"`, `idempotencyKey`, `wait`) |
+| `herdr_start_session` | create workspace + agent, optional task (`mode: "poteto"`, `idempotencyKey`, `wait`, `focus`) |
 | `herdr_list_sessions` | tracked sessions + live state |
 | `herdr_get_session` | one session + live info |
 | `herdr_prompt` | send a prompt |
 | `herdr_read_output` | read recent output |
 | `herdr_wait` | wait for states |
 | `herdr_send_keys` | send raw keys |
+| `herdr_focus_session` | bring the session front in attached classic herdr TUI clients |
 | `herdr_close_session` | close workspace, drop record |
 
 ## Security model
@@ -121,6 +123,7 @@ Remote agents pay per token. A local Claude Code / OMP session on this machine r
 - Requires `herdr` installed and, for real work, its server (the bridge spawns it detached if `workspace list` reports it down, then polls).
 - Sessions persist in a single JSON file (`HERDR_BRIDGE_STATE_FILE`, default `~/.local/state/herdr-bridge/sessions.json`), written atomically. Fine for one operator; not a fleet store.
 - Live agent state is best-effort per request (`unknown` when herdr does not answer).
+- Focus targets the classic herdr server (`~/.config/herdr/herdr.sock`). It brings the workspace front for TUI clients attached to that server (plain `herdr`). It does not create terminals in the separate `herdr-core` app (`hc` terminals, `/run/user/1000/herdr-core/default.sock`).
 - First Claude Code session in a folder stops at Claude's "Trust this folder?" dialog. Herdr reports it as `blocked` and `agent start` returns `agent_not_ready`. Trust the folder once (locally in a terminal, or via `herdr_send_keys` after reading the pane), then prompt the session. Never answer a blocked approval UI blind: read `herdr_read_output` first.
 - TypeScript runs via Node type stripping: keep syntax erasable (no enums, namespaces, or parameter properties).
 

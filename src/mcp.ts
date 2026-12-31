@@ -6,6 +6,7 @@ import {
   KINDS,
   SessionStore,
   closeSession,
+  focusSession,
   herdrStatus,
   liveInfo,
   promptSession,
@@ -42,7 +43,7 @@ export const TOOLS = [
   {
     name: 'herdr_start_session',
     description:
-      'Start a coding-agent session in a herdr workspace. mode "poteto" pins poteto-mode via prompt preamble. idempotencyKey makes retries safe.',
+      'Start a coding-agent session in a herdr workspace. mode "poteto" pins poteto-mode via prompt preamble. idempotencyKey makes retries safe. focus=true brings the workspace and agent pane front in attached classic herdr TUI clients.',
     inputSchema: schema(
       {
         kind: str,
@@ -53,6 +54,7 @@ export const TOOLS = [
         idempotencyKey: str,
         wait: bool,
         timeoutMs: num,
+        focus: bool,
         agentArgs: { type: 'array', items: str },
       },
       ['kind', 'cwd'],
@@ -87,6 +89,11 @@ export const TOOLS = [
     name: 'herdr_send_keys',
     description: 'Send raw keys (e.g. Escape, Enter) to a session agent.',
     inputSchema: schema({ id: str, keys: { type: 'array', items: str } }, ['id', 'keys']),
+  },
+  {
+    name: 'herdr_focus_session',
+    description: 'Bring the session workspace and agent pane front in attached classic herdr TUI clients.',
+    inputSchema: schema({ id: str }, ['id']),
   },
   {
     name: 'herdr_close_session',
@@ -145,6 +152,10 @@ async function callTool(store: SessionStore, name: string, args: Record<string, 
       const session = requireSession(store, String(args.id ?? ''));
       const result = await sendKeys(session, args.keys as string[]);
       return { result };
+    }
+    case 'herdr_focus_session': {
+      const session = requireSession(store, String(args.id ?? ''));
+      return focusSession(session);
     }
     case 'herdr_close_session': {
       const session = requireSession(store, String(args.id ?? ''));

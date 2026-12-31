@@ -147,6 +147,20 @@ test('create omp session with poteto preamble reaches fake herdr prompt', async 
   const outBody = await out.json();
   assert.match(outBody.text, /fake output for fix-flaky-test/);
 
+  // Focus endpoint brings workspace and agent front; create stayed --no-focus.
+  assert.equal(fakeLog().filter((a) => a[0] === 'workspace' && a[1] === 'focus').length, 0);
+  const foc = await fetch(`${base}/v1/sessions/${session.id}/focus`, { method: 'POST', headers: auth, body: '{}' });
+  assert.equal(foc.status, 200);
+  const focBody = await foc.json();
+  assert.equal(focBody.result.focused, true);
+  assert.equal(focBody.result.workspaceId, session.workspaceId);
+  const wsFocus = fakeLog().filter((a) => a[0] === 'workspace' && a[1] === 'focus');
+  assert.equal(wsFocus.length, 1);
+  assert.equal(wsFocus[0][2], session.workspaceId);
+  const agFocus = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'focus');
+  assert.equal(agFocus.length, 1);
+  assert.equal(agFocus[0][2], session.name);
+
   // Idempotency: replay returns same session, no second workspace.
   const replay = await fetch(`${base}/v1/sessions`, {
     method: 'POST',
@@ -179,7 +193,7 @@ test('MCP initialize, tools/list, tools/call', async () => {
 
   const list = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   const names = list.body.result.tools.map((t) => t.name);
-  for (const expected of ['herdr_status', 'herdr_list_kinds', 'herdr_start_session', 'herdr_prompt', 'herdr_close_session']) {
+  for (const expected of ['herdr_status', 'herdr_list_kinds', 'herdr_start_session', 'herdr_prompt', 'herdr_focus_session', 'herdr_close_session']) {
     assert.ok(names.includes(expected), `tools/list includes ${expected}`);
   }
 
@@ -199,6 +213,24 @@ test('MCP initialize, tools/list, tools/call', async () => {
 
   const get405 = await fetch(`${base}/mcp`, { headers: auth });
   assert.equal(get405.status, 405);
+});
+
+test('create with focus=true uses --focus and brings workspace front', async () => {
+  const res = await fetch(`${base}/v1/sessions`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ kind: 'omp', cwd: tmp, label: 'Focus Me', focus: true }),
+  });
+  assert.equal(res.status, 201);
+  const s = await res.json();
+  const mine = fakeLog().filter((a) => a[0] === 'workspace' && a[1] === 'create' && a.includes('Focus Me'));
+  assert.equal(mine.length, 1);
+  assert.ok(mine[0].includes('--focus'));
+  assert.ok(!mine[0].includes('--no-focus'));
+  const wf = fakeLog().filter((a) => a[0] === 'workspace' && a[1] === 'focus' && a[2] === s.workspaceId);
+  assert.equal(wf.length, 1);
+  const del = await fetch(`${base}/v1/sessions/${s.id}`, { method: 'DELETE', headers: auth });
+  assert.equal(del.status, 204);
 });
 
 test('no env token: server generates local token file (0600), fail-closed until presented', async () => {
