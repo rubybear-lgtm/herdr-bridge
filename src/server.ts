@@ -403,6 +403,7 @@ const server = http.createServer(async (req, res) => {
             mode: typeof body.mode === 'string' ? body.mode : undefined,
             wait: body.wait === true,
             timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+            queue: body.queue === true,
           });
           sendJson(res, 200, { result });
           return;

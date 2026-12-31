@@ -409,6 +409,37 @@ export function sanitizeAgentName(label: string | undefined, kind: string): stri
   return `hb-${kind}-${randomSuffix()}`.slice(0, 32);
 }
 
+/** Taken names are store names plus live herdr agents. The live list is
+ * best effort: a failure means store-only, never a failed create. */
+async function takenAgentNames(store: SessionStore): Promise<Set<string>> {
+  const taken = new Set(store.sessions.map((s) => s.name));
+  try {
+    const result = await runHerdr(['agent', 'list'], 10000);
+    const agents = asRecord(result)?.agents;
+    if (Array.isArray(agents)) {
+      for (const entry of agents) {
+        const n = asRecord(entry)?.name;
+        if (typeof n === 'string' && n) taken.add(n);
+      }
+    }
+  } catch {
+    // Live list failed; store names still guard collisions within the bridge.
+  }
+  return taken;
+}
+
+/** First free name: base, then base-2, base-3, ... The suffix replaces the
+ * tail so the total stays <=32 chars and still matches NAME_RE. */
+function uniqueAgentName(base: string, taken: Set<string>): string {
+  if (!taken.has(base)) return base;
+  for (let n = 2; ; n++) {
+    const suffix = `-${n}`;
+    const head = base.slice(0, 32 - suffix.length).replace(/[-_]+$/, '');
+    const candidate = `${head}${suffix}`;
+    if (NAME_RE.test(candidate) && !taken.has(candidate)) return candidate;
+  }
+}
+
 export const POTETO_PREAMBLE =
   'poteto-mode pinned. Every turn follows skill://poteto-mode (playbook router + principles index). Unpin with /poteto-mode off.\n\n';
 
@@ -529,10 +560,17 @@ export async function startSession(
     const existing = store.getByIdempotencyKey(input.idempotencyKey);
     if (existing) {
       if (input.focus) await focusSession(existing).catch(() => {});
+      const replayBase = input.label ? sanitizeAgentName(input.label, input.kind) : undefined;
+      const replayWarnings = [
+        ...modelWarnings,
+        ...(replayBase && existing.name !== replayBase
+          ? [`agent_name_suffixed:${replayBase}->${existing.name}`]
+          : []),
+      ];
       return {
         session: existing,
         created: false,
-        ...(modelWarnings.length ? { warnings: modelWarnings } : {}),
+        ...(replayWarnings.length ? { warnings: replayWarnings } : {}),
       };
     }
   }
@@ -549,7 +587,9 @@ export async function startSession(
 
   await ensureHerdrServer();
 
-  const name = sanitizeAgentName(input.label, input.kind);
+  const baseName = sanitizeAgentName(input.label, input.kind);
+  const name = uniqueAgentName(baseName, await takenAgentNames(store));
+  const nameWarnings = name !== baseName ? [`agent_name_suffixed:${baseName}->${name}`] : [];
   const label = input.label || name;
   const created = await runHerdr(
     ['workspace', 'create', '--cwd', cwd, '--label', label, input.focus ? '--focus' : '--no-focus'],
@@ -599,6 +639,7 @@ export async function startSession(
   ];
   if (effectiveAgentArgs.length) startArgs.push('--', ...effectiveAgentArgs);
   const warnings = [
+    ...nameWarnings,
     ...modelWarnings,
     ...preflightWarnings,
     ...(input.kind === 'claude' ? claudeTrustWarnings(cwd) : []),
@@ -659,6 +700,7 @@ export interface PromptInput {
   mode?: string;
   wait?: boolean;
   timeoutMs?: number;
+  queue?: boolean;
 }
 
 export async function promptSession(
@@ -668,6 +710,18 @@ export async function promptSession(
 ): Promise<unknown> {
   if (typeof input.text !== 'string' || !input.text) {
     throw new HttpError(400, 'validation_error', 'text is required');
+  }
+  // Snapshot check, not a lock: live state can change between this check
+  // and the prompt below. Only an explicit "working" blocks; "unknown"
+  // (liveInfo failure fallback) proceeds and herdr still rejects truly
+  // blocked agents itself. herdr --wait turn attribution limits remain.
+  const { state } = await liveInfo(session);
+  if (state === 'working' && !input.queue) {
+    throw new HttpError(
+      409,
+      'agent_busy',
+      `agent ${session.name} is working; retry when idle or send with queue:true`,
+    );
   }
   const text = buildPromptText(input.text, input.mode ?? session.mode);
   const args = ['agent', 'prompt', session.name, text];
@@ -739,9 +793,11 @@ export async function liveInfo(session: Session): Promise<{ state: string; agent
   try {
     const agent = await runHerdr(['agent', 'get', session.name], 10000);
     const record = asRecord(agent);
+    // Real herdr shape: result.agent.agent_status. Older/fake shapes use
+    // state/status at either level. Check agent_status first.
     const state =
-      pick(record, ['state', 'status']) ??
-      pick(asRecord(record?.agent), ['state', 'status']) ??
+      pick(asRecord(record?.agent), ['agent_status', 'state', 'status']) ??
+      pick(record, ['agent_status', 'state', 'status']) ??
       'unknown';
     return { state, agent };
   } catch {

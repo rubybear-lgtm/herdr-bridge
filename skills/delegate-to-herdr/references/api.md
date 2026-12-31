@@ -13,10 +13,10 @@ Every endpoint except `GET /healthz` requires
 | GET | `/v1/status` | — | `{server, status, version}` (raw herdr text) |
 | GET | `/v1/kinds` | — | `{kinds: [{kind, herdrKind, label}]}` |
 | GET | `/v1/models?kind=omp&q=flash` | `kind?` (default `omp`), `q?` substring filter | `{kind, models: [{provider, id, selector, name, contextWindow, maxTokens, thinking, allowed}], excludedByPolicy}`. OMP policy-banned models are excluded and counted in `excludedByPolicy` (within the query-filtered set). Other kinds return `models: []` plus an explanatory `note`. omp query failure is 502 `models_unavailable` |
-| POST | `/v1/sessions` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, ttlMs?, agentArgs?, focus?, model?, intent?}` | session (201; 200 on idempotent replay), plus `prompt` when a task was sent. `focus: true` brings the workspace front in attached classic herdr TUI clients. `ttlMs` (finite, > 0) sets `expiresAt`; expired sessions are reaped. When the agent start is blocked (`agent_not_ready`), returns 202 with the session, `created: true`, `blocked: true`, and `error`, and sends no prompt. Claude creates for untrusted folders add `warnings: ["claude_folder_not_trusted"]`. Model selection resolves on the bridge box (see below); start results may carry model `warnings` on every path, including blocked 202s |
+| POST | `/v1/sessions` | `{kind, cwd, task?, label?, mode?, idempotencyKey?, wait?, timeoutMs?, ttlMs?, agentArgs?, focus?, model?, intent?}` | session (201; 200 on idempotent replay), plus `prompt` when a task was sent. `focus: true` brings the workspace front in attached classic herdr TUI clients. `ttlMs` (finite, > 0) sets `expiresAt`; expired sessions are reaped. When the agent start is blocked (`agent_not_ready`), returns 202 with the session, `created: true`, `blocked: true`, and `error`, and sends no prompt. Claude creates for untrusted folders add `warnings: ["claude_folder_not_trusted"]`. Model selection resolves on the bridge box (see below); start results may carry model `warnings` on every path, including blocked 202s. If the sanitized agent name is already taken (tracked session or live herdr agent), the bridge suffixes it (`-2`, `-3`, ..., truncated to 32 chars) and adds `agent_name_suffixed:<base>-><chosen>` to `warnings` |
 | GET | `/v1/sessions` | — | `{sessions: [...]}` with best-effort `liveState` |
 | GET | `/v1/sessions/:id` | — | session + `live` agent info |
-| POST | `/v1/sessions/:id/prompt` | `{text, mode?, wait?, timeoutMs?}` | `{result}` |
+| POST | `/v1/sessions/:id/prompt` | `{text, mode?, wait?, timeoutMs?, queue?}` | `{result}`. 409 `agent_busy` when the agent's live state is `working`, unless `queue: true` |
 | GET | `/v1/sessions/:id/output?lines=120` | — | `{text}` |
 | POST | `/v1/sessions/:id/wait` | `{timeoutMs?, states?}` | `{result}` |
 | POST | `/v1/sessions/:id/keys` | `{keys: [string]}` | `{result}` |
@@ -42,9 +42,13 @@ owner config).
 
 `kind` is `claude` or `omp`. `cwd` must be absolute, exist, and sit under
 `HERDR_BRIDGE_ROOTS`. `mode: "poteto"` prepends the poteto-mode pin
-preamble to the task text. Errors are `{error: {code, message}}`; herdr
-errors pass their code through (502, or 409 for `agent_blocked` /
-`agent_not_ready`); validation is 400; unknown routes are 404.
+preamble to the task text. Prompting an agent whose live state is
+`working` fails with 409 `agent_busy` unless `queue: true` is sent; the
+check is a snapshot, not a lock, so state can change before herdr accepts
+the prompt and herdr's own `agent_blocked` still applies. Errors are
+`{error: {code, message}}`; herdr errors pass their code through (502, or
+409 for `agent_blocked` / `agent_not_ready` / `agent_busy`); validation
+is 400; unknown routes are 404.
 
 ## MCP (Streamable HTTP, POST /mcp)
 
@@ -59,7 +63,7 @@ Stateless JSON-RPC 2.0. Methods: `initialize`, `ping`, `tools/list`,
 | `herdr_list_models` | `{kind?, q?}` (omp catalog with policy-banned models excluded and counted in `excludedByPolicy`; other kinds return empty + `note`) |
 | `herdr_list_sessions` | — |
 | `herdr_get_session` | `{id}` |
-| `herdr_prompt` | `{id, text, mode?, wait?, timeoutMs?}` |
+| `herdr_prompt` | `{id, text, mode?, wait?, timeoutMs?, queue?}` (`agent_busy` rejection when the agent is working, unless `queue: true`) |
 | `herdr_read_output` | `{id, lines?}` |
 | `herdr_wait` | `{id, timeoutMs?, states?}` |
 | `herdr_send_keys` | `{id, keys}` |

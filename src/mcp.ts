@@ -82,8 +82,12 @@ export const TOOLS = [
   },
   {
     name: 'herdr_prompt',
-    description: 'Send a prompt to a session agent. Refuses implicitly via herdr error when the agent is blocked.',
-    inputSchema: schema({ id: str, text: str, mode: { type: 'string', enum: ['poteto', 'plain'] }, wait: bool, timeoutMs: num }, ['id', 'text']),
+    description:
+      'Send a prompt to a session agent. Refuses implicitly via herdr error when the agent is blocked. Rejects with agent_busy (409) when the agent is working, unless queue:true sends anyway; the busy check is a snapshot, not a lock.',
+    inputSchema: schema(
+      { id: str, text: str, mode: { type: 'string', enum: ['poteto', 'plain'] }, wait: bool, timeoutMs: num, queue: bool },
+      ['id', 'text'],
+    ),
   },
   {
     name: 'herdr_read_output',
@@ -157,6 +161,7 @@ async function callTool(store: SessionStore, name: string, args: Record<string, 
         mode: typeof args.mode === 'string' ? args.mode : undefined,
         wait: args.wait === true,
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+        queue: args.queue === true,
       });
       return { result };
     }

@@ -80,7 +80,7 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 | POST | `/v1/sessions` | create workspace + agent, optional task prompt; 201, 200 on idempotent replay, or 202 when the agent start is blocked (`blocked: true`, session record included) |
 | GET | `/v1/sessions` | tracked sessions with best-effort live state |
 | GET | `/v1/sessions/:id` | one session + live agent info |
-| POST | `/v1/sessions/:id/prompt` | prompt the agent (`mode: "poteto"` pins poteto-mode) |
+| POST | `/v1/sessions/:id/prompt` | prompt the agent (`mode: "poteto"` pins poteto-mode). A working agent is rejected with 409 `agent_busy` unless `queue: true` is sent; the check is a snapshot of live state, not a lock |
 | GET | `/v1/sessions/:id/output?lines=N` | recent terminal output as `{text}` |
 | POST | `/v1/sessions/:id/wait` | wait for agent states |
 | POST | `/v1/sessions/:id/keys` | send raw keys |
@@ -99,7 +99,7 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 | `herdr_list_models` | discover models for a kind (`kind`, `q` substring filter; omp only, other kinds return empty + note) |
 | `herdr_list_sessions` | tracked sessions + live state |
 | `herdr_get_session` | one session + live info |
-| `herdr_prompt` | send a prompt |
+| `herdr_prompt` | send a prompt (`queue: true` overrides the 409 `agent_busy` rejection for a working agent) |
 | `herdr_read_output` | read recent output |
 | `herdr_wait` | wait for states |
 | `herdr_send_keys` | send raw keys |
@@ -147,6 +147,7 @@ Remote agents pay per token. A local Claude Code / OMP session on this machine r
 - Requires `herdr` installed and, for real work, its server (the bridge spawns it detached if `workspace list` reports it down, then polls).
 - Sessions persist in a single JSON file (`HERDR_BRIDGE_STATE_FILE`, default `~/.local/state/herdr-bridge/sessions.json`), written atomically. Fine for one operator; not a fleet store.
 - Live agent state is best-effort per request (`unknown` when herdr does not answer).
+- Agent names must be unique. When the sanitized name is already taken by a tracked session or a live herdr agent, the bridge picks the first free `-2`, `-3`, ... suffix (truncated to 32 chars) and the start result carries `agent_name_suffixed:<base>-><chosen>`. Prompting a working agent fails with 409 `agent_busy`; send `queue: true` to prompt anyway. The busy check is a snapshot, not a lock, so herdr can still reject a prompt that lands on a blocked agent. The guard only fires when herdr reports `working`. For OMP-led sessions herdr currently has no detection manifest (`herdr agent explain` shows `default_known_agent_idle_fallback`) and reports `idle` during generation and tool waits, so the rejection may not trigger live for OMP; it still applies wherever herdr does report `working`.
 - Focus targets the classic herdr server (`~/.config/herdr/herdr.sock`). It brings the workspace front for TUI clients attached to that server (plain `herdr`). It does not create terminals in the separate `herdr-core` app (`hc` terminals, `/run/user/1000/herdr-core/default.sock`).
 - First Claude Code session in a folder stops at Claude's "Trust this folder?" dialog. Herdr reports it as `blocked` and `agent start` returns `agent_not_ready`. The bridge returns HTTP 202 with the session record and `blocked: true` instead of failing the create; trust the folder once (locally in a terminal, or via `herdr_send_keys` after reading the pane), then prompt the session. Never answer a blocked approval UI blind: read `herdr_read_output` first. For `kind: "claude"`, creates also carry a `claude_folder_not_trusted` warning when `~/.claude.json` shows the folder untrusted; the warning never blocks the start.
 - Sessions can carry a TTL: pass `ttlMs` on create and the record gains `expiresAt`. A background reaper (`HERDR_BRIDGE_REAP_INTERVAL_MS`, default 60000; 0 or invalid disables it) closes expired sessions and drops their records even when the close fails. Idempotent replays do not extend `expiresAt`.

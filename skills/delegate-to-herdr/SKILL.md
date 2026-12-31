@@ -46,6 +46,12 @@ agent's own context unless you pass that context in the task text.
 
 - Never prompt an agent that `herdr_wait`/output shows as blocked or waiting
   on a human question. Read the output, answer the question, then prompt.
+- Prompting a working agent is rejected with `agent_busy` (409) unless
+  `queue: true` is truly intended. The busy check is a live-state snapshot,
+  not a lock, so a queued prompt can still land on a blocked agent.
+- Duplicate labels get suffixed agent names (`-2`, `-3`, ...). The create
+  result carries an `agent_name_suffixed:<base>-><chosen>` warning and the
+  session record holds the chosen name; use that name, not the label.
 - A blocked start returns HTTP 202 (REST) with the session record,
   `blocked: true`, and an `agent_not_ready` error (MCP: same fields on the
   tool result). It means the agent is blocked during startup (for Claude:

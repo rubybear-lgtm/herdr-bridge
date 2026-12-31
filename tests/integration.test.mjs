@@ -692,3 +692,89 @@ test('models: GET /v1/models filters, claude note, and MCP herdr_list_models', a
   assert.deepEqual(listed.models, [], 'MCP list models excludes banned opus models');
   assert.ok(listed.excludedByPolicy >= 1, 'MCP excludedByPolicy counts the banned opus hit');
 });
+
+test('duplicate label gets a suffixed agent name with a warning', async () => {
+  const ids = [];
+  try {
+    const first = await createSession({ kind: 'omp', cwd: tmp, label: 'collide-probe' });
+    assert.equal(first.status, 201);
+    assert.equal(first.body.name, 'collide-probe');
+    ids.push(first.body.id);
+
+    const second = await createSession({ kind: 'omp', cwd: tmp, label: 'collide-probe' });
+    assert.equal(second.status, 201);
+    assert.equal(second.body.name, 'collide-probe-2');
+    assert.ok(
+      Array.isArray(second.body.warnings) &&
+        second.body.warnings.includes('agent_name_suffixed:collide-probe->collide-probe-2'),
+      'second create warns that the name was suffixed',
+    );
+    ids.push(second.body.id);
+
+    const third = await createSession({ kind: 'omp', cwd: tmp, label: 'collide-probe' });
+    assert.equal(third.status, 201);
+    assert.equal(third.body.name, 'collide-probe-3');
+    assert.ok(
+      Array.isArray(third.body.warnings) &&
+        third.body.warnings.includes('agent_name_suffixed:collide-probe->collide-probe-3'),
+      'third create warns that the name was suffixed',
+    );
+    ids.push(third.body.id);
+  } finally {
+    for (const id of ids) await deleteSession(id);
+  }
+});
+
+test('prompt to a working agent is 409 agent_busy unless queue:true', async () => {
+  const created = await createSession({ kind: 'omp', cwd: tmp, label: 'busy-probe' });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.name, 'busy-probe');
+  const id = created.body.id;
+  const promptsFor = () =>
+    fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === 'busy-probe');
+  try {
+    assert.equal(promptsFor().length, 0, 'no prompt sent on create without a task');
+
+    const liveRes = await fetch(`${base}/v1/sessions/${id}`, { headers: auth });
+    assert.equal(liveRes.status, 200);
+    const liveBody = await liveRes.json();
+    assert.equal(liveBody.live.state, 'working', 'live state parsed from nested agent_status');
+
+    const rejected = await fetch(`${base}/v1/sessions/${id}/prompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: 'hello' }),
+    });
+    assert.equal(rejected.status, 409);
+    const rejectedBody = await rejected.json();
+    assert.equal(rejectedBody.error.code, 'agent_busy');
+    assert.equal(promptsFor().length, 0, 'busy rejection must not send a prompt');
+
+    const queued = await fetch(`${base}/v1/sessions/${id}/prompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: 'hello', queue: true }),
+    });
+    assert.equal(queued.status, 200);
+    assert.equal(promptsFor().length, 1, 'queue:true prompt reaches herdr');
+    assert.equal(promptsFor()[0][3], 'hello');
+
+    const mcpRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 92,
+        method: 'tools/call',
+        params: { name: 'herdr_prompt', arguments: { id, text: 'via mcp', queue: true } },
+      }),
+    });
+    assert.equal(mcpRes.status, 200);
+    const mcpBody = await mcpRes.json();
+    assert.equal(mcpBody.result.isError, undefined);
+    assert.equal(promptsFor().length, 2, 'MCP queue:true prompt reaches herdr');
+    assert.equal(promptsFor()[1][3], 'via mcp');
+  } finally {
+    await deleteSession(id);
+  }
+});

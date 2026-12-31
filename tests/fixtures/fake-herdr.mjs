@@ -55,7 +55,8 @@ if (cmd === '--version') {
 } else if (cmd === 'agent' && sub === 'read') {
   out({ result: { text: `fake output for ${argv[2]}\n` } });
 } else if (cmd === 'agent' && sub === 'get') {
-  out({ result: { name: argv[2], state: 'idle' } });
+  const state = String(argv[2] ?? '').includes('busy-') ? 'working' : 'idle';
+  out({ result: { agent: { name: argv[2], agent: 'omp', agent_status: state }, type: 'agent_info' } });
 } else if (cmd === 'agent' && sub === 'wait') {
   out({ result: { state: 'idle', agent: argv[2] } });
 } else if (cmd === 'agent' && sub === 'send-keys') {
