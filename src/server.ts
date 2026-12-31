@@ -404,6 +404,7 @@ const server = http.createServer(async (req, res) => {
             wait: body.wait === true,
             timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
             queue: body.queue === true,
+            waitFor: typeof body.waitFor === 'string' ? body.waitFor : undefined,
           });
           sendJson(res, 200, { result });
           return;

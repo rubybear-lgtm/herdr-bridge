@@ -55,6 +55,7 @@ export const TOOLS = [
         idempotencyKey: str,
         wait: bool,
         timeoutMs: num,
+        waitFor: str,
         ttlMs: num,
         focus: bool,
         agentArgs: { type: 'array', items: str },
@@ -83,9 +84,9 @@ export const TOOLS = [
   {
     name: 'herdr_prompt',
     description:
-      'Send a prompt to a session agent. Refuses implicitly via herdr error when the agent is blocked. Rejects with agent_busy (409) when the agent is working, unless queue:true sends anyway; the busy check is a snapshot, not a lock.',
+      'Send a prompt to a session agent. Refuses implicitly via herdr error when the agent is blocked. Rejects with agent_busy (409) when the agent is working, unless queue:true sends anyway; the busy check is a snapshot, not a lock. omp only: waitFor submits without herdr --wait and polls output until the string appears more often than before submit (timeoutMs deadline, default 120000); the result gains waitFor {match, matched, timedOut}. Choose a string that does not appear in the prompt text. An omp agent_prompt_stalled on a --wait prompt returns {stalled:true, submitted:true} instead of an error.',
     inputSchema: schema(
-      { id: str, text: str, mode: { type: 'string', enum: ['poteto', 'plain'] }, wait: bool, timeoutMs: num, queue: bool },
+      { id: str, text: str, mode: { type: 'string', enum: ['poteto', 'plain'] }, wait: bool, timeoutMs: num, queue: bool, waitFor: str },
       ['id', 'text'],
     ),
   },
@@ -162,6 +163,7 @@ async function callTool(store: SessionStore, name: string, args: Record<string, 
         wait: args.wait === true,
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
         queue: args.queue === true,
+        waitFor: typeof args.waitFor === 'string' ? args.waitFor : undefined,
       });
       return { result };
     }

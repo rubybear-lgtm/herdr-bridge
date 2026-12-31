@@ -30,6 +30,16 @@ agent's own context unless you pass that context in the task text.
      workspace for the same job.
    - `wait: true` + `timeoutMs` if you want the first prompt to complete
      before returning; otherwise poll.
+   - On OMP sessions, prefer `waitFor` over `wait: true`: herdr has no OMP
+     detection manifest, so its `--wait` gate can stall on a prompt that was
+     submitted and ran. `waitFor` submits without `--wait` and polls output
+     until your string appears more often than before submit (deadline
+     `timeoutMs`, default 120000; the result gains
+     `waitFor: {match, matched, timedOut}`). Pick a string that does not
+     appear in the prompt text itself (a hash, a generated token, file
+     contents), or pane echo of the prompt can match immediately. Without
+     `waitFor`, prompt without `wait` and poll `herdr_read_output` instead.
+     `waitFor` on a non-omp session is a 400 `validation_error`.
    - `focus: true` only when a human watching the classic herdr TUI should
      be brought to this session. Focus does not create terminals in the
      separate herdr-core (`hc`) app; bridge sessions are invisible there.
@@ -49,6 +59,10 @@ agent's own context unless you pass that context in the task text.
 - Prompting a working agent is rejected with `agent_busy` (409) unless
   `queue: true` is truly intended. The busy check is a live-state snapshot,
   not a lock, so a queued prompt can still land on a blocked agent.
+- On OMP, an `agent_prompt_stalled` result (`{stalled: true, submitted: true}`)
+  means the prompt was submitted but herdr observed no working state within
+  5s (its known OMP detection fallback). Read `herdr_read_output` before
+  resubmitting; do not assume the prompt was lost.
 - Duplicate labels get suffixed agent names (`-2`, `-3`, ...). The create
   result carries an `agent_name_suffixed:<base>-><chosen>` warning and the
   session record holds the chosen name; use that name, not the label.

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fake `herdr` CLI for tests: emits JSON envelopes like the real CLI and
 // appends every invocation as a JSON line to $FAKE_HERDR_LOG.
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 
 const argv = process.argv.slice(2);
@@ -19,6 +19,25 @@ function fail(code, message) {
 function argValue(flag) {
   const i = argv.indexOf(flag);
   return i >= 0 ? argv[i + 1] : undefined;
+}
+function logHasPrompt(name) {
+  const log = process.env.FAKE_HERDR_LOG;
+  if (!log || !existsSync(log)) return false;
+  try {
+    return readFileSync(log, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .some((line) => {
+        try {
+          const a = JSON.parse(line).argv;
+          return Array.isArray(a) && a[0] === 'agent' && a[1] === 'prompt' && a[2] === name;
+        } catch {
+          return false;
+        }
+      });
+  } catch {
+    return false;
+  }
 }
 
 const [cmd, sub] = argv;
@@ -51,9 +70,15 @@ if (cmd === '--version') {
   if (t > 300000) fail('invalid_agent_timeout', 'agent start timeout max is 300000ms');
   out({ result: { agent: argv[2], kind: argValue('--kind'), state: 'running' } });
 } else if (cmd === 'agent' && sub === 'prompt') {
+  if (argv.includes('--wait') && String(argv[2] ?? '').includes('stall-')) {
+    fail('agent_prompt_stalled', 'no working state observed');
+  }
   out({ result: { ok: true, agent: argv[2] } });
 } else if (cmd === 'agent' && sub === 'read') {
-  out({ result: { text: `fake output for ${argv[2]}\n` } });
+  let text = `fake output for ${argv[2]}\n`;
+  const marker = process.env.FAKE_READ_MARKER;
+  if (marker && logHasPrompt(argv[2])) text += `${marker}\n`;
+  out({ result: { text } });
 } else if (cmd === 'agent' && sub === 'get') {
   const state = String(argv[2] ?? '').includes('busy-') ? 'working' : 'idle';
   out({ result: { agent: { name: argv[2], agent: 'omp', agent_status: state }, type: 'agent_info' } });

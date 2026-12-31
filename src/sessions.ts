@@ -49,6 +49,7 @@ export interface StartSessionInput {
   idempotencyKey?: string;
   wait?: boolean;
   timeoutMs?: number;
+  waitFor?: string;
   ttlMs?: number;
   agentArgs?: string[];
   focus?: boolean;
@@ -533,6 +534,29 @@ export interface StartSessionResult {
   warnings?: string[];
 }
 
+/** waitFor is omp-only: herdr has no OMP detection manifest, so callers
+ * wait on output content instead of herdr --wait. Fail fast at every entry. */
+function validateWaitFor(kind: string, waitFor: string | undefined): void {
+  if (waitFor === undefined) return;
+  if (typeof waitFor !== 'string' || waitFor === '') {
+    throw new HttpError(400, 'validation_error', 'waitFor must be a non-empty string');
+  }
+  if (kind !== 'omp') {
+    throw new HttpError(400, 'validation_error', 'waitFor is only supported for omp sessions');
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, ms);
+  return promise;
+}
+
+function countOccurrences(text: string, needle: string): number {
+  if (!needle) return 0;
+  return text.split(needle).length - 1;
+}
+
 export async function startSession(
   store: SessionStore,
   input: StartSessionInput,
@@ -545,6 +569,7 @@ export async function startSession(
       `unknown kind ${JSON.stringify(input.kind)}; expected one of ${Object.keys(KINDS).join(', ')}`,
     );
   }
+  validateWaitFor(input.kind, input.waitFor);
   if (input.ttlMs !== undefined && (!Number.isFinite(input.ttlMs) || input.ttlMs <= 0)) {
     throw new HttpError(400, 'validation_error', 'ttlMs must be a finite number > 0');
   }
@@ -668,6 +693,7 @@ export async function startSession(
       mode,
       wait: input.wait,
       timeoutMs: input.timeoutMs,
+      waitFor: input.waitFor,
     });
   }
   return { session, created: true, promptResult, ...(warnings.length ? { warnings } : {}) };
@@ -701,6 +727,7 @@ export interface PromptInput {
   wait?: boolean;
   timeoutMs?: number;
   queue?: boolean;
+  waitFor?: string;
 }
 
 export async function promptSession(
@@ -711,6 +738,7 @@ export async function promptSession(
   if (typeof input.text !== 'string' || !input.text) {
     throw new HttpError(400, 'validation_error', 'text is required');
   }
+  validateWaitFor(session.kind, input.waitFor);
   // Snapshot check, not a lock: live state can change between this check
   // and the prompt below. Only an explicit "working" blocks; "unknown"
   // (liveInfo failure fallback) proceeds and herdr still rejects truly
@@ -724,13 +752,61 @@ export async function promptSession(
     );
   }
   const text = buildPromptText(input.text, input.mode ?? session.mode);
+  // OMP waitFor: herdr has no OMP detection manifest, so herdr --wait's
+  // working-observation gate can stall on a prompt that was submitted and
+  // ran. Submit without --wait and poll output for a caller-supplied
+  // result-only string. waitFor implies waiting; input.wait is ignored.
+  // The string must not appear in the prompt text itself, or pane echo of
+  // the prompt can match immediately.
+  if (input.waitFor !== undefined) {
+    let baseline = '';
+    try {
+      baseline = await readOutput(session, 200);
+    } catch {
+      baseline = '';
+    }
+    const baselineCount = countOccurrences(baseline, input.waitFor);
+    const promptResult = await runHerdr(['agent', 'prompt', session.name, text], 60000 + 10000);
+    store.touch(session);
+    const deadline = Date.now() + (input.timeoutMs ?? 120000);
+    let matched = false;
+    while (!matched && Date.now() < deadline) {
+      await sleep(Math.min(1000, Math.max(0, deadline - Date.now())));
+      try {
+        matched = countOccurrences(await readOutput(session, 200), input.waitFor) > baselineCount;
+      } catch {
+        // Keep polling until the deadline; submission already succeeded.
+      }
+    }
+    const waitForInfo = { match: input.waitFor, matched, timedOut: !matched };
+    const record = asRecord(promptResult);
+    return record ? { ...record, waitFor: waitForInfo } : { result: promptResult, waitFor: waitForInfo };
+  }
   const args = ['agent', 'prompt', session.name, text];
   let timeout = 60000;
   if (input.wait) {
     timeout = input.timeoutMs ?? 120000;
     args.push('--wait', '--timeout', String(timeout));
   }
-  const result = await runHerdr(args, timeout + 10000);
+  let result: unknown;
+  try {
+    result = await runHerdr(args, timeout + 10000);
+  } catch (err) {
+    // OMP-only: herdr's idle fallback can report agent_prompt_stalled for a
+    // prompt that was submitted and ran. Convert to a submitted result;
+    // callers verify via read output before resubmitting. Non-omp kinds keep
+    // the existing herdr error mapping.
+    if (session.kind === 'omp' && err instanceof HerdrError && err.code === 'agent_prompt_stalled') {
+      store.touch(session);
+      return {
+        stalled: true,
+        submitted: true,
+        code: 'agent_prompt_stalled',
+        note: 'prompt was submitted but herdr observed no working state within 5s (known OMP detection fallback); verify via herdr_read_output before resubmitting',
+      };
+    }
+    throw err;
+  }
   store.touch(session);
   return result;
 }

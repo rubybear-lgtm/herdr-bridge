@@ -123,6 +123,7 @@ before(async () => {
       HERDR_BRIDGE_MODEL_ALIASES_FILE: aliasesFile,
       FAKE_HERDR_LOG: logFile,
       FAKE_OMP_LOG: ompLogFile,
+      FAKE_READ_MARKER: 'DONE_MARKER_7',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -776,5 +777,143 @@ test('prompt to a working agent is 409 agent_busy unless queue:true', async () =
     assert.equal(promptsFor()[1][3], 'via mcp');
   } finally {
     await deleteSession(id);
+  }
+});
+
+test('omp prompt waitFor matches on output after submit without herdr --wait', async () => {
+  const created = await createSession({ kind: 'omp', cwd: tmp, label: 'waitfor-match' });
+  assert.equal(created.status, 201);
+  const id = created.body.id;
+  const name = created.body.name;
+  try {
+    const res = await fetch(`${base}/v1/sessions/${id}/prompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: 'produce the marker', wait: true, waitFor: 'DONE_MARKER_7', timeoutMs: 15000 }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.result.waitFor.match, 'DONE_MARKER_7');
+    assert.equal(body.result.waitFor.matched, true);
+    assert.equal(body.result.waitFor.timedOut, false);
+    const prompts = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === name);
+    assert.equal(prompts.length, 1);
+    assert.ok(!prompts[0].includes('--wait'), 'waitFor submit omits herdr --wait');
+  } finally {
+    await deleteSession(id);
+  }
+});
+
+test('omp prompt waitFor timeout returns matched:false without throwing', async () => {
+  const created = await createSession({ kind: 'omp', cwd: tmp, label: 'waitfor-timeout' });
+  assert.equal(created.status, 201);
+  const id = created.body.id;
+  const name = created.body.name;
+  try {
+    const res = await fetch(`${base}/v1/sessions/${id}/prompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: 'never finish', waitFor: 'NEVER_APPEARS_XYZ', timeoutMs: 2000 }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.result.waitFor.match, 'NEVER_APPEARS_XYZ');
+    assert.equal(body.result.waitFor.matched, false);
+    assert.equal(body.result.waitFor.timedOut, true);
+    const prompts = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === name);
+    assert.equal(prompts.length, 1);
+    assert.ok(!prompts[0].includes('--wait'), 'waitFor submit omits herdr --wait');
+  } finally {
+    await deleteSession(id);
+  }
+});
+
+test('omp create with task and waitFor reports match in body.prompt', async () => {
+  const created = await createSession({
+    kind: 'omp',
+    cwd: tmp,
+    label: 'waitfor-create',
+    task: 'do the thing',
+    wait: true,
+    timeoutMs: 15000,
+    waitFor: 'DONE_MARKER_7',
+  });
+  assert.equal(created.status, 201);
+  try {
+    assert.equal(created.body.prompt.waitFor.match, 'DONE_MARKER_7');
+    assert.equal(created.body.prompt.waitFor.matched, true);
+    assert.equal(created.body.prompt.waitFor.timedOut, false);
+    const prompts = fakeLog().filter(
+      (a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === created.body.name,
+    );
+    assert.equal(prompts.length, 1);
+    assert.ok(!prompts[0].includes('--wait'), 'create-time waitFor submit omits herdr --wait');
+  } finally {
+    await deleteSession(created.body.id);
+  }
+});
+
+test('waitFor on claude is 400 on prompt and on create before workspace creation', async () => {
+  const created = await createSession({ kind: 'claude', cwd: tmp, label: 'claude-waitfor' });
+  assert.equal(created.status, 201);
+  const id = created.body.id;
+  try {
+    const res = await fetch(`${base}/v1/sessions/${id}/prompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: 'hello', waitFor: 'DONE_MARKER_7' }),
+    });
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(body.error.code, 'validation_error');
+    assert.equal(body.error.message, 'waitFor is only supported for omp sessions');
+    const prompts = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === created.body.name);
+    assert.equal(prompts.length, 0, 'rejected waitFor prompt must not reach herdr');
+  } finally {
+    await deleteSession(id);
+  }
+
+  const label = 'claude-waitfor-create';
+  const rejected = await createSession({ kind: 'claude', cwd: tmp, label, task: 'hello', waitFor: 'DONE_MARKER_7' });
+  assert.equal(rejected.status, 400);
+  assert.equal(rejected.body.error.code, 'validation_error');
+  assert.equal(rejected.body.error.message, 'waitFor is only supported for omp sessions');
+  const creates = fakeLog().filter((a) => a[0] === 'workspace' && a[1] === 'create' && a.includes(label));
+  assert.equal(creates.length, 0, 'rejected waitFor create must not create a workspace');
+});
+
+test('omp agent_prompt_stalled converts to submitted result; claude stall stays an error', async () => {
+  const omp = await createSession({ kind: 'omp', cwd: tmp, label: 'stall-probe' });
+  assert.equal(omp.status, 201);
+  assert.ok(omp.body.name.includes('stall-'));
+  const claude = await createSession({ kind: 'claude', cwd: tmp, label: 'stall-claude' });
+  assert.equal(claude.status, 201);
+  try {
+    const res = await fetch(`${base}/v1/sessions/${omp.body.id}/prompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: 'hello stall', wait: true }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.result.stalled, true);
+    assert.equal(body.result.submitted, true);
+    assert.equal(body.result.code, 'agent_prompt_stalled');
+    assert.match(body.result.note, /verify via herdr_read_output before resubmitting/);
+    const ompPrompts = fakeLog().filter((a) => a[0] === 'agent' && a[1] === 'prompt' && a[2] === omp.body.name);
+    assert.equal(ompPrompts.length, 1);
+    assert.ok(ompPrompts[0].includes('--wait'), 'stall conversion came from a --wait prompt');
+
+    const cres = await fetch(`${base}/v1/sessions/${claude.body.id}/prompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: 'hello stall', wait: true }),
+    });
+    assert.equal(cres.status, 502);
+    const cbody = await cres.json();
+    assert.equal(cbody.error.code, 'agent_prompt_stalled');
+  } finally {
+    await deleteSession(omp.body.id);
+    await deleteSession(claude.body.id);
   }
 });

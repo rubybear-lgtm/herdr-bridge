@@ -80,12 +80,14 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 | POST | `/v1/sessions` | create workspace + agent, optional task prompt; 201, 200 on idempotent replay, or 202 when the agent start is blocked (`blocked: true`, session record included) |
 | GET | `/v1/sessions` | tracked sessions with best-effort live state |
 | GET | `/v1/sessions/:id` | one session + live agent info |
-| POST | `/v1/sessions/:id/prompt` | prompt the agent (`mode: "poteto"` pins poteto-mode). A working agent is rejected with 409 `agent_busy` unless `queue: true` is sent; the check is a snapshot of live state, not a lock |
+| POST | `/v1/sessions/:id/prompt` | prompt the agent (`mode: "poteto"` pins poteto-mode). A working agent is rejected with 409 `agent_busy` unless `queue: true` is sent; the check is a snapshot of live state, not a lock. OMP only: `waitFor` (string) polls output for a result string instead of herdr `--wait` (see below) |
 | GET | `/v1/sessions/:id/output?lines=N` | recent terminal output as `{text}` |
 | POST | `/v1/sessions/:id/wait` | wait for agent states |
 | POST | `/v1/sessions/:id/keys` | send raw keys |
 | POST | `/v1/sessions/:id/focus` | bring workspace and agent pane front in attached classic herdr TUI clients |
 | DELETE | `/v1/sessions/:id` | close the herdr workspace, drop the record (204) |
+
+OMP `waitFor` prompts: herdr has no OMP detection manifest (`herdr agent explain` shows `default_known_agent_idle_fallback`), so herdr `--wait` can stall on a prompt that was submitted and ran. On `kind: "omp"` sessions only, send `waitFor: "<string>"` (on prompt, or on create with a task) to submit without `--wait` and poll output once a second, up to `timeoutMs` (default 120000), until the string occurs more often than it did before submit. The prompt result gains `waitFor: {match, matched, timedOut}`; a timeout still returns 200 because submission succeeded. Choose a string that does not appear in the prompt text itself (a hash, a generated token, file contents); echo of the prompt in the pane can otherwise match immediately. `waitFor` on a non-omp session, or an empty `waitFor`, is 400 `validation_error` (on create, before any workspace is created). An omp `--wait` prompt that herdr reports as `agent_prompt_stalled` returns 200 with `{stalled: true, submitted: true, code: "agent_prompt_stalled", note}`; read the output before resubmitting. Non-omp stalls keep the herdr error.
 
 ## MCP tools
 
@@ -95,11 +97,11 @@ Auth: `Authorization: Bearer <HERDR_BRIDGE_TOKEN>` on everything except `GET /he
 | --- | --- |
 | `herdr_status` | herdr reachability + raw status text |
 | `herdr_list_kinds` | kinds registry |
-| `herdr_start_session` | create workspace + agent, optional task (`mode: "poteto"`, `idempotencyKey`, `wait`, `focus`, `ttlMs`, `model`, `intent`) |
+| `herdr_start_session` | create workspace + agent, optional task (`mode: "poteto"`, `idempotencyKey`, `wait`, `waitFor` (omp only), `focus`, `ttlMs`, `model`, `intent`) |
 | `herdr_list_models` | discover models for a kind (`kind`, `q` substring filter; omp only, other kinds return empty + note) |
 | `herdr_list_sessions` | tracked sessions + live state |
 | `herdr_get_session` | one session + live info |
-| `herdr_prompt` | send a prompt (`queue: true` overrides the 409 `agent_busy` rejection for a working agent) |
+| `herdr_prompt` | send a prompt (`queue: true` overrides the 409 `agent_busy` rejection for a working agent; omp-only `waitFor` polls output for a result string, result gains `waitFor: {match, matched, timedOut}`) |
 | `herdr_read_output` | read recent output |
 | `herdr_wait` | wait for states |
 | `herdr_send_keys` | send raw keys |
