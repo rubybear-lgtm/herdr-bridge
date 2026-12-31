@@ -35,6 +35,12 @@ mark the accumulated post-initial feature set.
   with owner and description; `docs/grok-bot.md` setup guide, including
   the combined connector-plus-vault-token path.
 - GitHub Actions CI and a gated live smoke script (`scripts/smoke-live.sh`).
+- Incremental output cursor on session reads (line-diff deltas instead of
+  full snapshots on every poll).
+- Worktree-isolated sessions (`worktree: true`) with dirty-checkout
+  retained close semantics. Branches are never deleted by the bridge.
+- Lifecycle hardening: `HERDR_BRIDGE_MAX_SESSIONS` cap (429) and boot-time
+  reconciliation of records whose Herdr workspace is gone.
 
 ## 0.1.0 — 2026-12-31
 
