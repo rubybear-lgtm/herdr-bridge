@@ -1,5 +1,7 @@
 {
   "name": "herdr-bridge",
+  "owner": { "name": "ruby" },
+  "description": "Delegate coding tasks from any agent to local Claude Code / OMP poteto-mode sessions via herdr-bridge.",
   "plugins": [
     {
       "name": "herdr-bridge",

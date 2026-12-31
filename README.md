@@ -53,7 +53,7 @@ npm test
 
 ## Install as a plugin
 
-This repo root is an Agent Plugins 1.0.0 plugin (`plugin.json`, `mcp.json`), and also a Claude Code plugin (`.claude-plugin/plugin.json`, `.mcp.json`, `marketplace.json`).
+This repo root is an Agent Plugins 1.0.0 plugin (`plugin.json`, `mcp.json`), and also a Claude Code plugin (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.mcp.json`).
 
 Claude Code:
 
